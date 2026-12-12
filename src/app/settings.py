@@ -1,5 +1,3 @@
-"""Application settings using pydantic-settings."""
-
 from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -27,8 +25,15 @@ class Settings(BaseSettings):
     # Database settings
     database_url: str = "sqlite:///./app.db"
 
+    # Groq LLM settings
+    groq_api_key: str
+    groq_model: str = "openai/gpt-oss-120b"
+    groq_base_url: str = "https://api.groq.com/openai/v1"
 
-@lru_cache
+    # Application access token for server-side authentication
+    app_access_token: str = ""
+
+
+@lru_cache()
 def get_settings() -> Settings:
-    """Get cached settings instance."""
     return Settings()

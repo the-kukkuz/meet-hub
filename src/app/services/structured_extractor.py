@@ -20,13 +20,13 @@ R1  Nothing is emitted that the transcript does not explicitly support.
 R2  Every decision / task / blocker carries the verbatim transcript line as
     ``evidence`` (speaker label preserved).
 R3  ``assignee`` is null unless a named person appears in the transcript and
-    matches a detected speaker — collective phrasing ("we", "the team") and
+    matches a detected speaker â€” collective phrasing ("we", "the team") and
     pronouns never resolve to an individual.
 R4  ``due_date`` is null unless a date is stated *and* resolves to an ISO
     ``YYYY-MM-DD`` value; unresolvable dates degrade to null rather than
     being guessed.
 R5  Suggestions, hedged opinions and open debate are not decisions.
-R6  An empty or missing transcript yields nulls and empty lists — never
+R6  An empty or missing transcript yields nulls and empty lists â€” never
     invented content.
 """
 
@@ -48,7 +48,7 @@ from app.services.transcript_processor import (
 
 _SPEAKER_LINE_RE = re.compile(r"^([A-Z][a-zA-Z0-9\s\.\-']+?)\s*:\s*(.*)$")
 
-# WebVTT preamble metadata — not conversation.
+# WebVTT preamble metadata â€” not conversation.
 _VTT_HEADER_RE = re.compile(
     r"^(?:WEBVTT|NOTE|STYLE|REGION)\b|^(?:Kind|Language)\s*:",
     re.IGNORECASE,
@@ -165,7 +165,7 @@ def sanitize_speakers(speakers: list[str], utterances: list[dict]) -> list[str]:
 def _normalize(text: str) -> str:
     """Collapse whitespace and tidy casing for output fields."""
     text = re.sub(r"\s+", " ", text or "").strip()
-    text = text.strip(" \t\n-–—:;,.")
+    text = text.strip(" \t\n-â€“â€”:;,.")
     if text:
         text = text[0].upper() + text[1:]
     return text
@@ -290,7 +290,7 @@ _DECISION_PATTERNS = [
     r"(?P<detail>[^.\n!?;]+)",
 ]
 
-# Hedged / speculative language — proves the topic was discussed, not decided.
+# Hedged / speculative language â€” proves the topic was discussed, not decided.
 _NON_FINAL_RE = re.compile(
     r"\b(?:maybe|perhaps|possibly|might|could|should\s+we|let'?s\s+consider|"
     r"consider|considering|propose|proposed|suggest|suggested|what\s+if|"
@@ -320,7 +320,7 @@ def extract_decisions(utterances: list[dict]) -> list[dict]:
             if len(detail) < _MIN_DETAIL_LEN:
                 continue
 
-            # R5 — hedged phrasing disqualifies the line as a decision.
+            # R5 â€” hedged phrasing disqualifies the line as a decision.
             window = f"{match.group(0)} {match.group('detail')}"
             if _NON_FINAL_RE.search(window):
                 continue
@@ -368,7 +368,7 @@ _TASK_PATTERNS = [
     r"\bplease\s+(?P<detail>[^.\n!?]+)",
 ]
 
-# Hedged phrasing — a suggestion is not a confirmed task.
+# Hedged phrasing â€” a suggestion is not a confirmed task.
 _SUGGESTION_RE = re.compile(
     r"\b(?:maybe|perhaps|might|could|possibly|probably|likely|presumably|"
     r"should\s+we|let'?s\s+see|consider|suggest|propose|what\s+if|assuming|"
@@ -379,7 +379,7 @@ _SUGGESTION_RE = re.compile(
 
 _SELF_REF_RE = re.compile(r"^\s*(?:i|i'?ll|i'?m|we'?ll|we'?re)\b", re.IGNORECASE)
 
-# Never resolve an owner to a pronoun or collective — they are not people (R3).
+# Never resolve an owner to a pronoun or collective â€” they are not people (R3).
 _NON_PERSON_OWNERS = frozenset({
     "we", "i", "he", "she", "they", "it", "us", "them", "him", "her",
     "the team", "team", "everyone", "everybody", "all of us", "all",
@@ -410,7 +410,7 @@ def _resolve_assignee(
                 return candidate
         return None
 
-    # Self-assignment → the speaker, provided they were identified.
+    # Self-assignment â†’ the speaker, provided they were identified.
     if _SELF_REF_RE.match(utterance["text"]):
         speaker = utterance["speaker"]
         if speaker and speaker.lower() not in {"unknown", "unassigned"}:
@@ -502,7 +502,7 @@ _BLOCKER_PATTERNS = [
     r"\b(?:behind\s+schedule|delayed|delay|slipping|slipped|postponed|"
     r"pushed\s+back|overdue)\b",
 
-    # Resource constraints — a bare mention of "budget" is not a problem.
+    # Resource constraints â€” a bare mention of "budget" is not a problem.
     r"\b(?:over\s+budget|under\s+budget|budget\s+(?:constraint|cut|cuts|issue|"
     r"problem|gap|limit|tight|short|approval|shortfall)|no\s+budget|"
     r"budget\s+is\s+(?:tight|short|limited)|"
@@ -517,7 +517,7 @@ _BLOCKER_PATTERNS = [
     r"\b(?:if\s+we\s+don'?t|unless)\b",
 ]
 
-# "No blockers", "not at risk" — the absence of a problem is not a blocker.
+# "No blockers", "not at risk" â€” the absence of a problem is not a blocker.
 _BLOCKER_NEGATION_RE = re.compile(
     r"\b(?:no|not|none|without|nothing|zero|any)\s+"
     r"(?:blockers?|risks?|issues?|concerns?|problems?|dependencies?|"
@@ -626,7 +626,7 @@ def meeting_date_from_header(clean_text: str) -> Optional[str]:
 
     ``extract_meeting_date`` matches any date anywhere in the transcript, which
     is the right anchor for resolving *relative* deadlines but the wrong value
-    for "when did this meeting happen" — a task due 2026-10-15 must not become
+    for "when did this meeting happen" â€” a task due 2026-10-15 must not become
     the meeting date. Only a labelled or leading header line is accepted.
     """
     for raw_line in clean_text.split("\n"):
@@ -640,7 +640,7 @@ def meeting_date_from_header(clean_text: str) -> Optional[str]:
             if found:
                 return found
 
-        # The first speaker turn ends the header block — dates after it belong
+        # The first speaker turn ends the header block â€” dates after it belong
         # to the conversation, not to the meeting.
         speaker_match = _SPEAKER_LINE_RE.match(line)
         if speaker_match and _is_speaker_label(speaker_match.group(1)):
@@ -715,7 +715,7 @@ def build_summary(
     tasks: list[dict],
     blockers: list[dict],
 ) -> str:
-    """Build a 2–3 sentence summary composed only of extracted facts."""
+    """Build a 2â€“3 sentence summary composed only of extracted facts."""
     if not decisions and not tasks and not blockers:
         return _NO_EXTRACTION_SUMMARY
 
@@ -783,7 +783,15 @@ def build_summary(
 def extract_structured_report(raw_transcript: Optional[str]) -> dict:
     """Extract the structured meeting report from a raw transcript.
 
-    Accepts transcript text regardless of origin — typed by the user or read
+    Accepts transcript text regardless of origin -- typed by the user or read
+    from an uploaded `.txt` / `.vtt` file.
+
+    Raises:
+        Nothing. An empty transcript yields `None` fields and empty lists.
+    """
+    """Extract the structured meeting report from a raw transcript.
+
+    Accepts transcript text regardless of origin â€” typed by the user or read
     from an uploaded ``.txt`` / ``.vtt`` file.
 
     Raises:
@@ -834,3 +842,4 @@ def extract_structured_report(raw_transcript: Optional[str]) -> dict:
         "tasks": tasks,
         "blockers": blockers,
     }
+

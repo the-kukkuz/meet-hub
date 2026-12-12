@@ -1,3 +1,4 @@
+import logging
 import os
 import datetime
 import json
@@ -9,6 +10,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Depends, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from groq import APIError
 from app.settings import get_settings
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -22,13 +24,19 @@ from app.schemas import (
     CrossMeetingAnalysisRequest, CrossMeetingAnalysisResponse,
     IntelligenceExtractionRequest, IntelligenceExtractionResponse,
     StructuredExtractionRequest, StructuredExtractionResponse,
-    CalendarEventCreate, CalendarEventResponse
+    CalendarEventCreate, CalendarEventResponse,
+    KnowledgeQueryRequest, KnowledgeQueryResponse, KnowledgeSource,
 )
+
+from app.services.groq_service import generate_answer
+from app.services.context_retriever import retrieve_context
 from app.services import (
     process_transcript, answer_query, analyze_transcript_sentiment,
     generate_summary, analyze_cross_meeting_query, extract_intelligence,
     extract_structured_report
 )
+
+logger = logging.getLogger(__name__)
 
 load_dotenv()
 
@@ -60,8 +68,6 @@ app.add_middleware(
 
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
-
-
 
 @app.get("/health")
 async def health():
@@ -118,40 +124,83 @@ async def analyze_transcript_file_endpoint(file: UploadFile = File(...)):
 
 # Meeting Q&A endpoints
 @app.post("/meetings/query", response_model=MeetingQueryResponse)
-async def meeting_query_endpoint(request: MeetingQueryRequest, db: Session = Depends(get_db)):
-    """Answer questions based on meeting transcript context, enriched with knowledge graph facts."""
-    from app.services.knowledge_service import get_knowledge_facts_for_query, build_knowledge_evidence_context
-
-    kg_facts = get_knowledge_facts_for_query(db, request.query)
-    enhanced_context = list(request.context)
-    if kg_facts:
-        kg_context_chunk = build_knowledge_evidence_context(kg_facts)
-        if kg_context_chunk:
-            enhanced_context.insert(0, kg_context_chunk)
-
-    result = answer_query(request.query, enhanced_context)
-
-    # Append verified knowledge graph evidence quotes to source citations
-    if kg_facts:
-        existing_snippets = {
-            s["snippet"] if isinstance(s, dict) else s.snippet
-            for s in result.get("sources", [])
+def meeting_query_endpoint(
+    request: MeetingQueryRequest,
+    db: Session = Depends(get_db)
+):
+    # Retrieve stored meeting information
+    context = retrieve_context(db, request.query)
+    # Include selected meeting transcripts
+    selected_context = [
+        {
+            "type": "selected_meeting",
+            "transcript": transcript
         }
-        for f in kg_facts:
-            ev = f.get("evidence")
-            if ev and ev not in existing_snippets:
-                meeting_label = (
-                    f"Knowledge Graph (Meeting #{f['source_meeting_id']})"
-                    if f.get("source_meeting_id")
-                    else "Knowledge Graph"
-                )
-                result["sources"].append({
-                    "meeting": meeting_label,
-                    "snippet": ev
-                })
-                existing_snippets.add(ev)
+        for transcript in request.context
+        if transcript.strip()
+    ]
+    # Combine and normalize context records
+    context = selected_context + context
+    context = [
+        record if isinstance(record, dict)
+        else {
+            "type": "transcript",
+            "transcript": str(record)
+        }
+        for record in context
+        if record is not None
+    ]
+    if not context:
+        return {
+            "answer": "No meeting information available.",
+            "sources": []
+        }
 
-    return result
+    # Generate answer using Groq
+    try:
+        answer = generate_answer(request.query, context)
+    except APIError as exc:
+        logger.warning("Groq API failed: %s", type(exc).__name__)
+        # Retain existing rule-based Q&A
+        fallback_context = request.context or [
+            json.dumps(record, default=str)
+            for record in context
+        ]
+        result = answer_query(
+            request.query,
+            fallback_context
+        )
+        result["answer"] = (
+            "[Rule-based fallback]\n" + result["answer"]
+        )
+        return result
+
+    # Build source references
+    sources = []
+    for record in context:
+        snippet = (
+            record.get("evidence")
+            or record.get("transcript")
+            or record.get("description")
+        )
+        meeting_id = (
+            record.get("meeting_id")
+            or record.get("source_meeting_id")
+        )
+        if snippet:
+            sources.append({
+                "meeting": (
+                    f"Meeting #{meeting_id}"
+                    if meeting_id
+                    else record.get("title", "Selected meeting")
+                ),
+                "snippet": str(snippet)[:300]
+            })
+
+    return {
+        "answer": answer,
+        "sources": sources
+    }
 
 
 # Sentiment Analysis endpoints
@@ -374,6 +423,112 @@ async def get_entity_connections(entity_id: int, db: Session = Depends(get_db)):
     return result
 
 
+@app.post("/knowledge/query", response_model=KnowledgeQueryResponse)
+async def knowledge_query_endpoint(
+    request: KnowledgeQueryRequest,
+    db: Session = Depends(get_db),
+):
+    """Answer questions using knowledge base entities, relationships, and meeting transcripts.
+
+    Parses the transcript from the knowledge base and answers questions about the meeting
+    accordingly. Optionally scope to a specific meeting via meeting_id.
+    """
+    from app.models import Meeting
+    from app.services.knowledge_service import (
+        get_knowledge_facts_for_query,
+        build_knowledge_evidence_context,
+    )
+
+    context: list[str] = []
+    sources: list[KnowledgeSource] = []
+
+    # 1. Pull verified knowledge graph facts matching the question
+    kg_facts = get_knowledge_facts_for_query(
+        db, request.question, max_entities=request.limit
+    )
+    if kg_facts:
+        kg_context = build_knowledge_evidence_context(kg_facts)
+        if kg_context:
+            context.append(kg_context)
+        for f in kg_facts:
+            sources.append(
+                KnowledgeSource(
+                    meeting=(
+                        f"Meeting #{f['source_meeting_id']}"
+                        if f.get("source_meeting_id")
+                        else None
+                    ),
+                    entity_type=f["source"]["type"],
+                    entity_name=f["source"]["name"],
+                    relation_type=f["relation_type"],
+                    evidence=f.get("evidence"),
+                )
+            )
+
+    # 2. If a meeting_id is given, include that meeting's transcript as context
+    if request.meeting_id is not None:
+        meeting = db.get(Meeting, request.meeting_id)
+        if meeting:
+            context.append(meeting.transcript)
+            preview = (
+                meeting.transcript[:200] + "..."
+                if len(meeting.transcript) > 200
+                else meeting.transcript
+            )
+            sources.append(
+                KnowledgeSource(
+                    meeting=meeting.title,
+                    entity_type="MEETING",
+                    entity_name=meeting.title,
+                    evidence=preview,
+                )
+            )
+        else:
+            raise HTTPException(
+                status_code=404, detail=f"Meeting {request.meeting_id} not found"
+            )
+
+    if not context:
+        return KnowledgeQueryResponse(
+            answer="No relevant information found in the knowledge base.",
+            sources=[],
+        )
+
+    # 3. Answer the question — try Groq first, fall back to rule-based
+    answer_text = None
+    try:
+        answer_text = generate_answer(request.question, context)
+    except APIError as exc:
+        logger.warning("Groq API failed: %s", type(exc).__name__)
+        # Fall through to rule-based Q&A
+        answer_text = None
+
+    if not answer_text:
+        # Rule-based fallback using existing Q&A engine
+        enhanced_context = [r.get("transcript", "") for r in context if r.get("transcript")]
+        enhanced_context = [c for c in enhanced_context if c]
+        enhanced_context.extend(request.context[:5])
+
+        from app.services.meeting_qa import answer_query
+
+        result = answer_query(request.query, enhanced_context)
+        answer_text = result.get(
+            "answer",
+            "The information is not available in the provided transcripts.",
+        )
+
+        # Merge rule-based sources
+        seen_snippets = {s["snippet"] for s in sources}
+        for s in result.get("sources", []):
+            if s.get("snippet") and s["snippet"] not in seen_snippets:
+                sources.append(
+                    {"meeting": s.get("meeting", "Knowledge Graph"), "snippet": s["snippet"][:300]}
+                )
+                seen_snippets.add(s["snippet"])
+
+    return KnowledgeQueryResponse(answer=answer_text, sources=sources)
+
+
 # Calendar Endpoints
 @app.get("/calendar", response_model=list[CalendarEventResponse])
 async def list_calendar_events(
@@ -483,5 +638,4 @@ if __name__ == "__main__":
         "app.main:app",
         host=os.getenv("HOST", "0.0.0.0"),
         port=int(os.getenv("PORT", "8000")),
-        reload=True,
     )

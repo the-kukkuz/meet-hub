@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 
@@ -66,7 +66,7 @@ class MeetingQueryRequest(BaseModel):
     """Schema for meeting Q&A request."""
 
     query: str
-    context: list[str]  # List of transcript chunks to search
+    context: list[str] = Field(default_factory=list)
 
 
 # Sentiment Analysis schemas
@@ -197,6 +197,29 @@ class StructuredExtractionRequest(BaseModel):
     """Schema for a transcript typed/pasted by the user."""
 
     transcript: str = ""
+
+
+# Knowledge Base Query schemas
+class KnowledgeSource(BaseModel):
+    """Schema for a knowledge base source citation."""
+    meeting: str | None = None
+    entity_type: str | None = None
+    entity_name: str | None = None
+    relation_type: str | None = None
+    evidence: str | None = None
+
+
+class KnowledgeQueryRequest(BaseModel):
+    """Schema for knowledge base Q&A request."""
+    question: str
+    meeting_id: int | None = None
+    limit: int = 5
+
+
+class KnowledgeQueryResponse(BaseModel):
+    """Schema for knowledge base Q&A response."""
+    answer: str
+    sources: list[KnowledgeSource] = []
 
 
 # Cross-Meeting Analysis schemas

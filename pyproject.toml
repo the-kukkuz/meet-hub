@@ -19,6 +19,7 @@ dependencies = [
     "python-dotenv>=1.0.1",
     "python-multipart>=0.0.9",
     "spacy>=3.7.0",
+    "groq",
 ]
 
 [project.optional-dependencies]
@@ -40,3 +41,4 @@ packages = ["src/app"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 pythonpath = ["src"]
+

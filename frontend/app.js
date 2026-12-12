@@ -1269,16 +1269,17 @@ $('btn-chat').addEventListener('click', async () => {
       query, 
       context: contextList.length ? contextList : [state.currentMeeting.transcript || ""] 
     });
-    let answerText = res.answer || "No response received.";
-    if (res.sources && res.sources.length > 0) {
-      const sourcesText = res.sources
-        .map(s => `• [${s.meeting}] "${s.snippet}"`)
-        .join('\n');
-      answerText += `\n\nSources:\n${sourcesText}`;
-    }
+    const answerText = res.answer || "No response received.";
     appendMessage('bot', answerText);
   } catch (err) {
     appendMessage('bot', 'Error contacting intelligence: ' + err.message);
+  }
+});
+
+$('chat-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    $('btn-chat').click();
   }
 });
 

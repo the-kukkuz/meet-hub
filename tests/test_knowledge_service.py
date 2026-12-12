@@ -243,3 +243,22 @@ def test_get_knowledge_facts_for_query(db_session):
     assert "PostgreSQL" in context_str
 
 
+def test_meeting_qa_to_the_point_answer():
+    from app.services.meeting_qa import answer_query
+
+    kg_chunk = (
+        'Verified Knowledge Graph Facts:\n'
+        '- Complete the api integration (TASK) CREATED_IN Meeting 26/10/2026 (MEETING) | '
+        'Evidence: "naveen : i will complete the api integration by 20 october."'
+    )
+    transcript_chunk = 'naveen : i will complete the api integration by 20 october.'
+
+    res = answer_query("Who will complete the api integration?", [kg_chunk, transcript_chunk])
+    assert "Verified Knowledge Graph Facts" not in res["answer"]
+    assert "Naveen" in res["answer"]
+    assert "api integration" in res["answer"].lower()
+    # Confirm sources are clean
+    assert res["sources"][0]["meeting"] == "Knowledge Graph"
+
+
+
