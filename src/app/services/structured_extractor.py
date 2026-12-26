@@ -349,10 +349,10 @@ _TASK_PATTERNS = [
     rf"\b(?:action\s+item|action\s+items|todo|to-do|task)\s*[:\-]\s*"
     rf"(?P<detail>[^.\n!?]+)",
 
-    # Self-assignment: "I'll send the deck"
-    r"\b(?:i|i'?ll|i'?m\s+going\s+to)\s+(?:will|can|shall|am\s+going\s+to|"
-    r"'?m\s+going\s+to)?\s*(?P<detail>(?:will\s+|to\s+|need\s+to\s+|"
-    r"should\s+)?[^.\n!?]+)",
+    # Self-assignment: require an explicit commitment modal so past-tense updates
+    # like "I already finished..." or "I am blocked..." never become new tasks.
+    r"\b(?:i(?:'?ll|\s+(?:will|can|shall|am\s+going\s+to|'?m\s+going\s+to|"
+    r"need\s+to|have\s+to)))\s+(?P<detail>[^.\n!?]+)",
 
     # Passive assignment: "The migration plan is assigned to Marcus."
     rf"(?P<detail>[^.\n!?]+?)\s+(?:is|are|was|were|has\s+been|have\s+been)\s+"

@@ -202,9 +202,12 @@ def detect_speakers(clean_text: str) -> list[str]:
         return ["Unknown"]
 
     _LABEL_PREFIXES = {
-        'transcript', 'subtitle', 'caption', 'note',
+        'transcript', 'subtitle', 'caption', 'note', 'notes',
         'action item', 'task', 'todo', 'to-do',
         'decision', 'agreed', 'summary', 'update',
+        'meeting', 'date', 'agenda', 'topic', 'subject', 'title',
+        'attendees', 'participants', 'risk', 'risks', 'blocker', 'blockers',
+        'question', 'questions', 'issue', 'issues',
     }
 
     seen: set[str] = set()
@@ -287,6 +290,7 @@ def extract_decisions(clean_text: str) -> list[dict]:
         r'(?:we|the team|everyone)\s+(?:decided|agreed|will|shall|resolved|finalized|confirmed)\s+(?:that|to)?\s+([^.]+)',
         r'(?:it was|it\'s)\s+(?:decided|agreed|confirmed)\s+that\s+([^.]+)',
         r'(?:let\'s|let us)\s+(?:go ahead with|finalize|confirm|proceed with)\s+([^.]+)',
+        r'(?:let\'s|let us)\s+((?:delay|postpone|defer|cancel|drop|hold|pause|ship|launch)\s+[^.]+)',
         r'(?:the\s+)?(?:final\s+)?decision\s*(?:is|:)\s*:?\s*([^.\n!?]+)',
         r'agreed\s*:\s*([^.]+)',
         r'(?:going forward|from now on),\s*(?:we will|let\'s)\s+([^.]+)',

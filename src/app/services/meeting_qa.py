@@ -417,6 +417,9 @@ def _answer_what_query(query: str, chunks: list[dict]) -> str:
             res = scored[0]
         else:
             res = answers[0]
+        res = re.sub(r'^(?:to|that)\s+', '', res.strip(), flags=re.IGNORECASE)
+        if res:
+            res = res[0].upper() + res[1:]
         return res if res.endswith(".") else f"{res}."
 
     if chunks:

@@ -8,14 +8,14 @@ from dotenv import load_dotenv
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Depends, File, UploadFile, HTTPException
+from fastapi import FastAPI, Depends, File, Request, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from groq import APIError
 from app.settings import get_settings
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app import crud
-from app.database import get_db, init_db
+from app.database import INCOGNITO_HEADER, clear_incognito_session, get_db, init_db
 from app.schemas import (
     TranscriptProcessRequest, TranscriptProcessResponse,
     MeetingQueryRequest, MeetingQueryResponse,
@@ -73,6 +73,14 @@ from fastapi.responses import FileResponse
 async def health():
     """Health check endpoint."""
     return {"status": "healthy"}
+
+
+@app.delete("/session/incognito", status_code=200)
+async def clear_incognito_endpoint(request: Request):
+    """Dispose the ephemeral in-memory database for the given incognito session."""
+    session_id = request.headers.get(INCOGNITO_HEADER)
+    cleared = clear_incognito_session(session_id)
+    return {"cleared": cleared}
 
 
 # Transcript processing endpoints

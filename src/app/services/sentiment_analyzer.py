@@ -95,6 +95,12 @@ def segment_transcript(clean_text: str) -> list[dict]:
     current_speaker: Optional[str] = None
     current_text: list[str] = []
 
+    _HEADER_LABELS = {
+        "meeting", "date", "agenda", "topic", "subject", "title",
+        "transcript", "subtitle", "caption", "note", "notes",
+        "summary", "attendees", "participants", "context", "details",
+    }
+
     for line in lines:
         line = line.strip()
         if not line:
@@ -104,12 +110,15 @@ def segment_transcript(clean_text: str) -> list[dict]:
         speaker_match = re.match(r"^([A-Z][a-zA-Z0-9\s\.\-']+?)\s*:", line)
 
         if speaker_match:
+            candidate = speaker_match.group(1).strip()
+            if candidate.lower() in _HEADER_LABELS:
+                continue
             if current_speaker and current_text:
                 segments.append({
                     "speaker": current_speaker,
                     "text": ' '.join(current_text),
                 })
-            current_speaker = speaker_match.group(1).strip()
+            current_speaker = candidate
             text_after = line[speaker_match.end():].strip()
             current_text = [text_after] if text_after else []
         else:
