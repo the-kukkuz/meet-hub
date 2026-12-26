@@ -21,6 +21,18 @@
         <button class="nav-btn" data-target="knowledge">Knowledge</button>
         <button class="nav-btn" data-target="intake">Add Meeting</button>
         <button class="nav-btn" data-target="report">Report</button>
+        <label class="incognito-toggle" id="incognito-label" title="Temporary in-memory session (does not modify saved database)">
+          <input type="checkbox" id="incognito-toggle" />
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 12h20"></path>
+            <path d="M5 12l2-7h10l2 7"></path>
+            <circle cx="8" cy="17" r="3"></circle>
+            <circle cx="16" cy="17" r="3"></circle>
+            <path d="M11 17h2"></path>
+          </svg>
+          <span>Incognito</span>
+        </label>
+        <button type="button" class="incognito-clear-btn hidden" id="btn-clear-incognito" title="Clear temporary session data">Clear</button>
       </div>
     </nav>
 
@@ -69,20 +81,13 @@
         <h2 class="view-title">Structured Extraction Report</h2>
         <p class="subtitle">Evidence-anchored output — only what the transcript explicitly supports.</p>
       </div>
-      <div class="btn-container">
-        <button class="submit-btn" id="btn-generate-report">
-          <span class="btn-text">Generate Report</span>
-          <span class="loading-spinner hidden" id="report-spinner"></span>
-        </button>
-        <button class="btn-secondary hidden" id="btn-copy-json">Copy JSON</button>
-      </div>
-      <p class="report-hint">Uses the transcript from <strong>Add Meeting</strong> — uploaded <code>.txt</code>/<code>.vtt</code> file(s) or the pasted text.</p>
       <div id="report-output">
-        <div class="empty-state">No report generated yet. Add a transcript via 'Add Meeting', then generate the report.</div>
+        <div class="empty-state">No report generated yet. Add a transcript via 'Add Meeting', then click 'Generate Structured Report'.</div>
       </div>
       <div class="result-card hidden" id="report-json-card">
         <div class="card-header">
           <h3 class="section-title">Raw JSON</h3>
+          <button class="btn-small" id="btn-copy-json">Copy JSON</button>
         </div>
         <pre id="report-json"></pre>
       </div>

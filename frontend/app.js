@@ -12,6 +12,8 @@ const state = {
   currentMeeting: null,
   uploadedFiles: [],
   report: null,
+  incognitoSessionId: null,
+  currentView: 'dashboard',
 };
 
 // ─── Safe JSON Helper ───
@@ -32,6 +34,7 @@ const $$ = (sel) => document.querySelectorAll(sel);
 
 // ─── UI Transitions ───
 function switchView(viewName) {
+  state.currentView = viewName;
   $$('.view-section').forEach(v => v.classList.add('hidden'));
   $(`view-${viewName}`).classList.remove('hidden');
   
@@ -58,10 +61,18 @@ $('btn-back').addEventListener('click', () => {
 });
 
 // ─── API Helpers ───
+function apiHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (state.incognitoSessionId) {
+    headers['X-Incognito-Session'] = state.incognitoSessionId;
+  }
+  return headers;
+}
+
 async function apiPost(path, body) {
   const res = await fetch(`${API}${path}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(body),
   });
   if (!res.ok) {
@@ -74,7 +85,7 @@ async function apiPost(path, body) {
 async function apiPatch(path, body) {
   const res = await fetch(`${API}${path}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(body),
   });
   if (!res.ok) {
@@ -87,6 +98,7 @@ async function apiPatch(path, body) {
 async function apiDelete(path) {
   const res = await fetch(`${API}${path}`, {
     method: 'DELETE',
+    headers: apiHeaders(),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
@@ -96,12 +108,83 @@ async function apiDelete(path) {
 }
 
 async function apiGet(path) {
-  const res = await fetch(`${API}${path}`);
+  const res = await fetch(`${API}${path}`, {
+    headers: apiHeaders(),
+  });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || `Fetch failed (${res.status})`);
   }
   return res.json();
+}
+
+// ─── Incognito Session Controls ───
+function createIncognitoId() {
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+    return window.crypto.randomUUID();
+  }
+  return `inc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function refreshActiveView() {
+  state.currentMeeting = null;
+  kgState.selectedEntityId = null;
+  if (state.currentView === 'detail') {
+    switchView('dashboard');
+    document.querySelectorAll('.nav-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.target === 'dashboard');
+    });
+  } else if (state.currentView === 'dashboard') {
+    loadMeetings();
+  } else if (state.currentView === 'calendar-section') {
+    renderGlobalCalendar();
+  } else if (state.currentView === 'knowledge') {
+    loadKnowledgeEntities();
+  }
+}
+
+async function disposeCurrentIncognitoSession() {
+  if (!state.incognitoSessionId) return;
+  try {
+    await fetch(`${API}/session/incognito`, {
+      method: 'DELETE',
+      headers: { 'X-Incognito-Session': state.incognitoSessionId },
+    });
+  } catch {
+    // best-effort cleanup
+  }
+}
+
+const incognitoToggle = $('incognito-toggle');
+const incognitoLabel = $('incognito-label');
+const clearIncognitoBtn = $('btn-clear-incognito');
+
+if (incognitoToggle) {
+  incognitoToggle.addEventListener('change', async () => {
+    if (incognitoToggle.checked) {
+      state.incognitoSessionId = createIncognitoId();
+      if (incognitoLabel) incognitoLabel.classList.add('active');
+      if (clearIncognitoBtn) clearIncognitoBtn.classList.remove('hidden');
+      toast('Incognito ON — temporary session active (saved DB untouched).', 'info');
+    } else {
+      await disposeCurrentIncognitoSession();
+      state.incognitoSessionId = null;
+      if (incognitoLabel) incognitoLabel.classList.remove('active');
+      if (clearIncognitoBtn) clearIncognitoBtn.classList.add('hidden');
+      toast('Incognito OFF — returned to saved database.', 'success');
+    }
+    refreshActiveView();
+  });
+}
+
+if (clearIncognitoBtn) {
+  clearIncognitoBtn.addEventListener('click', async () => {
+    if (!state.incognitoSessionId) return;
+    await disposeCurrentIncognitoSession();
+    state.incognitoSessionId = createIncognitoId();
+    toast('Temporary incognito session cleared.', 'info');
+    refreshActiveView();
+  });
 }
 
 function toast(message, type = 'info') {
@@ -1011,7 +1094,7 @@ function reportItem(list, { title, meta = [], description = null, evidence = nul
 
   const head = document.createElement('div');
   head.className = 'report-item-head';
-  head.innerHTML = `<span class="report-item-title">${title}</span>`;
+  head.innerHTML = `<span class="report-item-title">${escapeHtml(title)}</span>`;
   item.appendChild(head);
 
   if (meta.length) {
@@ -1020,7 +1103,7 @@ function reportItem(list, { title, meta = [], description = null, evidence = nul
     meta.forEach(({ label, value }) => {
       const tag = document.createElement('span');
       tag.className = value ? 'meta-tag' : 'meta-tag null-tag';
-      tag.innerHTML = `<em>${label}</em> ${value || 'not stated'}`;
+      tag.innerHTML = `<em>${escapeHtml(label)}</em> ${escapeHtml(value || 'not stated')}`;
       metaRow.appendChild(tag);
     });
     item.appendChild(metaRow);
@@ -1050,37 +1133,38 @@ function reportSection(title, count, emptyMessage) {
 
   const header = document.createElement('div');
   header.className = 'card-header';
-  header.innerHTML = `<h3 class="section-title">${title} (${count})</h3>`;
+  header.innerHTML = `<h3 class="section-title">${escapeHtml(title)} (${count})</h3>`;
   card.appendChild(header);
 
   const list = document.createElement('div');
   list.className = 'report-list';
   if (count === 0) {
-    list.innerHTML = `<div class="report-empty">${emptyMessage}</div>`;
+    list.innerHTML = `<div class="report-empty">${escapeHtml(emptyMessage)}</div>`;
   }
   card.appendChild(list);
   return { card, list };
 }
 
-function renderReport(report) {
-  const output = $('report-output');
-  output.innerHTML = '';
+function renderSingleReport(output, report) {
+  const decisionsList = Array.isArray(report.decisions) ? report.decisions : [];
+  const tasksList = Array.isArray(report.tasks) ? report.tasks : [];
+  const blockersList = Array.isArray(report.blockers) ? report.blockers : [];
 
   // ── Title + summary ──
   const header = document.createElement('div');
   header.className = 'result-card report-header-card';
   header.innerHTML = `
-    <h3 class="report-title">${report.meeting_title || 'Untitled Meeting'}</h3>
-    <p class="report-summary">${report.summary}</p>
+    <h3 class="report-title">${escapeHtml(report.meeting_title || 'Untitled Meeting')}</h3>
+    <p class="report-summary">${escapeHtml(report.summary || '')}</p>
   `;
   output.appendChild(header);
 
   // ── Decisions ──
   const decisions = reportSection(
-    'Key Decisions', report.decisions.length,
+    'Key Decisions', decisionsList.length,
     'No finalized decisions were stated in the transcript.'
   );
-  report.decisions.forEach(d => reportItem(decisions.list, {
+  decisionsList.forEach(d => reportItem(decisions.list, {
     title: d.decision,
     evidence: d.evidence,
   }));
@@ -1088,10 +1172,10 @@ function renderReport(report) {
 
   // ── Tasks ──
   const tasks = reportSection(
-    'Action Items', report.tasks.length,
+    'Action Items', tasksList.length,
     'No confirmed action items were found in the transcript.'
   );
-  report.tasks.forEach(t => reportItem(tasks.list, {
+  tasksList.forEach(t => reportItem(tasks.list, {
     title: t.title,
     meta: [
       { label: 'Assignee', value: t.assignee },
@@ -1104,33 +1188,43 @@ function renderReport(report) {
 
   // ── Blockers ──
   const blockers = reportSection(
-    'Risks, Blockers & Open Questions', report.blockers.length,
+    'Risks, Blockers & Open Questions', blockersList.length,
     'No risks, blockers or open questions were raised.'
   );
-  report.blockers.forEach(b => reportItem(blockers.list, {
+  blockersList.forEach(b => reportItem(blockers.list, {
     title: b.issue,
     evidence: b.evidence,
   }));
   output.appendChild(blockers.card);
+}
+
+function renderReport(report) {
+  const output = $('report-output');
+  output.innerHTML = '';
+
+  const reportList = Array.isArray(report) ? report : [report];
+  reportList.forEach(single => renderSingleReport(output, single));
 
   // ── Raw JSON ──
   $('report-json').textContent = JSON.stringify(report, null, 2);
   $('report-json-card').classList.remove('hidden');
-  $('btn-copy-json').classList.remove('hidden');
 }
 
 async function generateReport({ navigate = false } = {}) {
-  if (navigate) switchView('report');
+  if (navigate) {
+    switchView('report');
+    document.querySelectorAll('.nav-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.target === 'report');
+    });
+  }
 
-  const btn = $('btn-generate-report');
-  const spinner = $('report-spinner');
-  btn.disabled = true;
-  spinner.classList.remove('hidden');
+  const triggerBtn = $('btn-report-from-intake');
+  if (triggerBtn) triggerBtn.disabled = true;
 
   try {
     const transcripts = await collectTranscripts();
     if (transcripts.length === 0) {
-      toast('Add a transcript file or paste text first.', 'error');
+      toast('Add a transcript file or paste text in Add Meeting first.', 'error');
       return;
     }
 
@@ -1147,12 +1241,10 @@ async function generateReport({ navigate = false } = {}) {
   } catch (err) {
     toast(err.message, 'error');
   } finally {
-    btn.disabled = false;
-    spinner.classList.add('hidden');
+    if (triggerBtn) triggerBtn.disabled = false;
   }
 }
 
-$('btn-generate-report').addEventListener('click', () => generateReport());
 $('btn-report-from-intake').addEventListener('click', () => generateReport({ navigate: true }));
 
 $('btn-copy-json').addEventListener('click', async () => {
@@ -1188,7 +1280,7 @@ function showMeetingDetail(m) {
     if (!h.value) return;
     const div = document.createElement('div');
     div.className = 'highlight-item';
-    div.innerHTML = `<h4>${h.label}</h4><p>${h.value}</p>`;
+    div.innerHTML = `<h4>${escapeHtml(h.label)}</h4><p>${escapeHtml(h.value)}</p>`;
     hList.appendChild(div);
   });
 
@@ -1270,7 +1362,7 @@ $('btn-chat').addEventListener('click', async () => {
       context: contextList.length ? contextList : [state.currentMeeting.transcript || ""] 
     });
     const answerText = res.answer || "No response received.";
-    appendMessage('bot', answerText);
+    appendMessage('bot', answerText, Array.isArray(res.sources) ? res.sources : []);
   } catch (err) {
     appendMessage('bot', 'Error contacting intelligence: ' + err.message);
   }
@@ -1283,11 +1375,75 @@ $('chat-input').addEventListener('keydown', (e) => {
   }
 });
 
-function appendMessage(sender, text) {
+function formatSafeChatText(rawText) {
+  // Strip any residual model-emitted 【...】 tags; sources render as interactive chips
+  const cleaned = String(rawText ?? '').replace(/\s*【[^】]*】/g, '').trim();
+  // Escape HTML FIRST to prevent XSS before applying minimal safe formatting
+  let safe = escapeHtml(cleaned);
+  safe = safe.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  safe = safe.replace(/\n+/g, '<br>');
+  return safe;
+}
+
+function appendMessage(sender, text, sources = []) {
   const hist = $('chat-history');
   const msg = document.createElement('div');
   msg.className = `msg ${sender}`;
-  msg.textContent = text;
+
+  if (sender === 'bot') {
+    const content = document.createElement('div');
+    content.className = 'msg-content';
+    content.innerHTML = formatSafeChatText(text);
+    msg.appendChild(content);
+
+    const validSources = (Array.isArray(sources) ? sources : []).filter(
+      s => s && (s.meeting || s.snippet)
+    );
+    if (validSources.length > 0) {
+      const chipRow = document.createElement('div');
+      chipRow.className = 'source-chips';
+
+      const label = document.createElement('span');
+      label.className = 'source-chips-label';
+      label.textContent = 'Sources:';
+      chipRow.appendChild(label);
+
+      const popover = document.createElement('div');
+      popover.className = 'source-popover hidden';
+
+      let activeIdx = null;
+      validSources.forEach((src, idx) => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'source-chip';
+        chip.textContent = String(idx + 1);
+        chip.title = src.meeting ? `Source ${idx + 1}: ${src.meeting}` : `Source ${idx + 1}`;
+        chip.addEventListener('click', () => {
+          if (activeIdx === idx) {
+            activeIdx = null;
+            popover.classList.add('hidden');
+            chipRow.querySelectorAll('.source-chip').forEach(c => c.classList.remove('active'));
+            return;
+          }
+          activeIdx = idx;
+          chipRow.querySelectorAll('.source-chip').forEach(c => c.classList.remove('active'));
+          chip.classList.add('active');
+          popover.innerHTML = `
+            <div class="source-popover-title">${escapeHtml(src.meeting || `Source ${idx + 1}`)}</div>
+            <div class="source-popover-snippet">${escapeHtml(src.snippet || 'No snippet recorded.')}</div>
+          `;
+          popover.classList.remove('hidden');
+        });
+        chipRow.appendChild(chip);
+      });
+
+      msg.appendChild(chipRow);
+      msg.appendChild(popover);
+    }
+  } else {
+    msg.textContent = text;
+  }
+
   hist.appendChild(msg);
   hist.scrollTop = hist.scrollHeight;
 }

@@ -347,3 +347,57 @@ textarea:focus { border-color: var(--c-dark); }
 .kg-target-link:hover { border-color: var(--c-dark); }
 .kg-evidence-quote { margin: 0; padding: 8px 12px; background: #FFF; border-left: 3px solid var(--c-dark); color: var(--c-dark); font-size: 0.8rem; font-style: italic; line-height: 1.5; border-top: 1px solid var(--c-border); border-right: 1px solid var(--c-border); border-bottom: 1px solid var(--c-border); }
 .kg-evidence-meta { margin-top: 6px; font-size: 0.7rem; color: var(--c-mid); text-align: right; }
+
+/* ─── INCOGNITO SESSION TOGGLE ─── */
+.incognito-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  margin-left: 8px;
+  border: 1px dashed var(--c-border);
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--c-mid);
+  cursor: pointer;
+  user-select: none;
+  transition: var(--transition);
+}
+.incognito-toggle input[type="checkbox"] {
+  accent-color: var(--c-dark);
+  cursor: pointer;
+}
+.incognito-toggle.active {
+  background: var(--c-dark);
+  color: var(--c-light);
+  border-style: solid;
+  border-color: var(--c-dark);
+}
+.incognito-clear-btn {
+  background: transparent;
+  border: 1px solid var(--c-dark);
+  color: var(--c-dark);
+  padding: 6px 10px;
+  font-size: 0.65rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  transition: var(--transition);
+}
+.incognito-clear-btn:hover {
+  background: var(--c-dark);
+  color: var(--c-light);
+}
+
+/* ─── CHAT CITATION CHIPS & POPOVER ─── */
+.msg-content { line-height: 1.55; word-wrap: break-word; }
+.source-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--c-border); }
+.source-chips-label { font-size: 0.65rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--c-mid); margin-right: 2px; }
+.source-chip { width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--c-dark); background: #fff; color: var(--c-dark); font-size: 0.65rem; font-weight: 800; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: var(--transition); padding: 0; }
+.source-chip:hover, .source-chip.active { background: var(--c-dark); color: var(--c-light); }
+.source-popover { margin-top: 8px; padding: 8px 10px; background: #fff; border: 1px solid var(--c-border); border-left: 3px solid var(--c-dark); font-size: 0.75rem; line-height: 1.45; }
+.source-popover-title { font-weight: 800; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--c-dark); margin-bottom: 4px; }
+.source-popover-snippet { color: #444; word-wrap: break-word; }
