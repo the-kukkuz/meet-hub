@@ -34,8 +34,9 @@ Response rules:
 4. Use bullet points for multiple facts.
 5. Limit responses to 3–5 points by default.
 6. Avoid introductions, conclusions and repetition.
-7. Provide detailed explanations only when requested.
+7. Provide detailed explanations and evidences only when requested.
 8. Do not repeat the user's question.
+9. Leave space after each bullet point for readability.
 
 Context rules:
 9. Prioritize the selected meeting for meeting-specific queries.
