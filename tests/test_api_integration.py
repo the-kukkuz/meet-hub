@@ -186,3 +186,79 @@ def test_cross_meeting_analyzer_iso_dates(client):
     res = r.json()
     assert "answer" in res
     assert "cross_meeting_insights" in res
+    assert "conflicting_decisions" in res
+    assert len(res["conflicting_decisions"]) >= 1
+
+
+def test_meetings_query_fallback_when_groq_returns_empty(client, monkeypatch):
+    monkeypatch.setattr("app.main.generate_answer", lambda q, ctx: "")
+
+    meeting_payload = {
+        "title": "Fallback Test Sync",
+        "word_count": 12,
+        "speakers": ["Alice", "Bob"],
+        "transcript": "Alice: Bob will ship the billing patch on Friday.",
+        "processed_data": {"decisions": [], "action_items": []},
+    }
+    client.post("/meetings", json=meeting_payload)
+
+    r = client.post("/meetings/query", json={
+        "query": "Who will ship the billing patch?",
+        "context": ["Alice: Bob will ship the billing patch on Friday."],
+    })
+    assert r.status_code == 200
+    data = r.json()
+    assert data["answer"].startswith("[Rule-based fallback]")
+    assert "Bob" in data["answer"]
+
+
+def test_knowledge_query_fallback_when_groq_returns_empty(client, monkeypatch):
+    monkeypatch.setattr("app.main.generate_answer", lambda q, ctx: "")
+
+    meeting_payload = {
+        "title": "Knowledge Fallback Sync",
+        "word_count": 15,
+        "speakers": ["Priya"],
+        "transcript": "Meeting: Knowledge Fallback Sync\nPriya: I will migrate the staging database.",
+        "processed_data": {"decisions": [], "action_items": []},
+    }
+    m_id = client.post("/meetings", json=meeting_payload).json()["meeting"]["id"]
+
+    r = client.post("/knowledge/query", json={
+        "question": "Who will migrate the staging database?",
+        "meeting_id": m_id,
+    })
+    assert r.status_code == 200
+    data = r.json()
+    assert "Priya" in data["answer"]
+    assert isinstance(data["sources"], list)
+    assert len(data["sources"]) >= 1
+
+
+def test_delete_meeting_cleans_up_knowledge_graph_preserving_shared_entities(client):
+    m1 = client.post("/meetings", json={
+        "title": "Meeting Alpha",
+        "word_count": 10,
+        "speakers": ["Alice"],
+        "transcript": "Meeting: Meeting Alpha\nAlice: We decided to adopt Redis caching.",
+        "processed_data": {"decisions": [], "action_items": []},
+    }).json()["meeting"]["id"]
+
+    m2 = client.post("/meetings", json={
+        "title": "Meeting Beta",
+        "word_count": 10,
+        "speakers": ["Alice"],
+        "transcript": "Meeting: Meeting Beta\nAlice: We decided to benchmark latency.",
+        "processed_data": {"decisions": [], "action_items": []},
+    }).json()["meeting"]["id"]
+
+    r_del = client.delete(f"/meetings/{m1}")
+    assert r_del.status_code == 200
+    assert r_del.json()["knowledge_deleted"]["deleted_relationships"] >= 1
+    assert r_del.json()["knowledge_deleted"]["deleted_entities"] >= 1
+
+    entities = client.get("/knowledge/entities").json()
+    names = {e["name"] for e in entities}
+    assert "Meeting Alpha" not in names
+    assert "Meeting Beta" in names
+    assert "Alice" in names

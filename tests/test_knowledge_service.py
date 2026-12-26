@@ -261,4 +261,53 @@ def test_meeting_qa_to_the_point_answer():
     assert res["sources"][0]["meeting"] == "Knowledge Graph"
 
 
+def test_task_resolution_links_via_calendar_event_id(db_session):
+    report1 = {
+        "meeting_title": "Sprint Kickoff",
+        "summary": "Planned login testing.",
+        "decisions": [],
+        "tasks": [
+            {
+                "title": "Test the login flow thoroughly",
+                "assignee": "Bob",
+                "evidence": "Bob: I will test the login flow thoroughly.",
+            }
+        ],
+        "blockers": [],
+    }
+    counts = sync_meeting_to_knowledge_graph(
+        db_session,
+        meeting_id=1,
+        meeting_title="Sprint Kickoff",
+        speakers=["Bob"],
+        structured_report=report1,
+        calendar_events=[{"id": 42, "title": "Test the login flow", "owner": "Bob", "date": "2026-10-30"}],
+    )
+    assert counts["entities"] >= 3
+
+    tasks = list_knowledge_entities(db_session, entity_type="TASK")
+    assert len(tasks) == 1
+    task_detail = get_connected_knowledge(db_session, tasks[0]["id"])
+    assert task_detail["entity"]["metadata"]["calendar_event_id"] == 42
+
+    # Resolve using calendar_event_id even with a paraphrased title
+    sync_meeting_to_knowledge_graph(
+        db_session,
+        meeting_id=2,
+        meeting_title="Sprint Review",
+        speakers=["Bob"],
+        structured_report={"meeting_title": "Sprint Review", "summary": "Done.", "decisions": [], "tasks": [], "blockers": []},
+        resolutions=[{
+            "event_id": 42,
+            "title": "Completely different phrasing",
+            "status": "RESOLVED",
+            "reason": "Completed in review.",
+        }],
+    )
+
+    updated = get_connected_knowledge(db_session, tasks[0]["id"])
+    rel_types = [c["relation_type"] for c in updated["connections"]]
+    assert "RESOLVES" in rel_types
+
+
 

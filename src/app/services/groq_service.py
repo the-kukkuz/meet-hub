@@ -69,11 +69,7 @@ def generate_answer(query: str, context: list[dict]) -> str:
         return ""
 
     try:
-        client = Groq(
-            api_key=settings.groq_api_key,
-            base_url=settings.groq_base_url,
-            timeout=30.0
-        )
+        client = _get_client()
 
         completion = client.chat.completions.create(
             model=settings.groq_model or "llama-3.3-70b-versatile",
@@ -100,8 +96,9 @@ def generate_answer(query: str, context: list[dict]) -> str:
             return ""
         return answer.strip()
 
-    except Exception:
+    except Exception as exc:
         # Groq call failed — caller should fall back to rule-based Q&A.
+        logger.warning("Groq generate_answer failed: %s", type(exc).__name__)
         return ""
 
 EXTRACTION_PROMPT = """

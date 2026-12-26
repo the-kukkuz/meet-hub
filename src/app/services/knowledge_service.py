@@ -5,9 +5,11 @@ populating the relational knowledge layer (KnowledgeEntity and KnowledgeRelation
 """
 
 import json
+import re
+from difflib import SequenceMatcher
 from typing import Optional
 from sqlalchemy.orm import Session
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, func, or_, delete
 
 from app.models import KnowledgeEntity, KnowledgeRelationship, Meeting
 
@@ -17,15 +19,65 @@ def normalize_name(name: str) -> str:
     return " ".join((name or "").strip().lower().split())
 
 
-def get_or_create_entity(
+def _token_set(text: str) -> set[str]:
+    """Extract significant lowercase tokens for fuzzy task matching."""
+    stop_words = {
+        "the", "and", "for", "with", "that", "this", "from", "will", "shall",
+        "must", "should", "can", "our", "your", "their", "are", "was", "were",
+        "been", "have", "has", "had", "item", "task", "action", "meeting",
+    }
+    return {t for t in re.findall(r"\b[a-zA-Z0-9]{3,}\b", (text or "").lower()) if t not in stop_words}
+
+
+def _task_similarity(a: str, b: str) -> float:
+    """Compute similarity between two task titles using Jaccard + SequenceMatcher."""
+    na, nb = normalize_name(a), normalize_name(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    ta, tb = _token_set(na), _token_set(nb)
+    jaccard = len(ta & tb) / len(ta | tb) if (ta and tb) else 0.0
+    seq = SequenceMatcher(None, na, nb).ratio()
+    return max(jaccard, seq)
+
+
+def _match_calendar_event_id(
+    task_title: str,
+    calendar_events: Optional[list[dict]],
+    threshold: float = 0.55,
+) -> Optional[int]:
+    """Find the best matching CalendarEvent ID for a structured TASK title."""
+    if not calendar_events or not task_title:
+        return None
+
+    best_id: Optional[int] = None
+    best_score = 0.0
+    for ev in calendar_events:
+        ev_id = ev.get("id")
+        ev_title = ev.get("title", "")
+        if ev_id is None or not ev_title:
+            continue
+        score = _task_similarity(task_title, ev_title)
+        if score > best_score:
+            best_score = score
+            best_id = ev_id
+
+    return best_id if best_score >= threshold else None
+
+
+def _get_or_create_entity_with_status(
     db: Session,
     entity_type: str,
     name: str,
     source_meeting_id: Optional[int] = None,
     description: Optional[str] = None,
     metadata: Optional[dict] = None
-) -> KnowledgeEntity:
-    """Find existing entity by canonical name and type, or create a new one."""
+) -> tuple[KnowledgeEntity, bool]:
+    """Find existing entity by canonical name and type, or create a new one.
+
+    Returns (entity, created).
+    """
     canon = normalize_name(name)
     stmt = select(KnowledgeEntity).where(
         KnowledgeEntity.entity_type == entity_type,
@@ -33,7 +85,13 @@ def get_or_create_entity(
     )
     existing = db.execute(stmt).scalars().first()
     if existing:
-        return existing
+        if metadata:
+            current_meta = json.loads(existing.metadata_json or "{}")
+            merged_meta = {**current_meta, **{k: v for k, v in metadata.items() if v is not None}}
+            if merged_meta != current_meta:
+                existing.metadata_json = json.dumps(merged_meta)
+                db.flush()
+        return existing, False
 
     new_entity = KnowledgeEntity(
         entity_type=entity_type,
@@ -45,7 +103,27 @@ def get_or_create_entity(
     )
     db.add(new_entity)
     db.flush()
-    return new_entity
+    return new_entity, True
+
+
+def get_or_create_entity(
+    db: Session,
+    entity_type: str,
+    name: str,
+    source_meeting_id: Optional[int] = None,
+    description: Optional[str] = None,
+    metadata: Optional[dict] = None
+) -> KnowledgeEntity:
+    """Find existing entity by canonical name and type, or create a new one."""
+    entity, _ = _get_or_create_entity_with_status(
+        db=db,
+        entity_type=entity_type,
+        name=name,
+        source_meeting_id=source_meeting_id,
+        description=description,
+        metadata=metadata,
+    )
+    return entity
 
 
 def create_relationship(
@@ -78,13 +156,62 @@ def create_relationship(
     return rel
 
 
+def _find_task_entity_for_resolution(
+    db: Session,
+    res: dict,
+    threshold: float = 0.55,
+) -> Optional[KnowledgeEntity]:
+    """Locate the TASK entity matching a work_resolver output.
+
+    Priority:
+    1. Exact match on metadata_json['calendar_event_id'].
+    2. Exact match on canonical_name.
+    3. Fuzzy similarity fallback across TASK entities.
+    """
+    all_tasks = list(
+        db.execute(
+            select(KnowledgeEntity).where(KnowledgeEntity.entity_type == "TASK")
+        ).scalars().all()
+    )
+    if not all_tasks:
+        return None
+
+    event_id = res.get("event_id")
+    if event_id is not None:
+        for task in all_tasks:
+            try:
+                meta = json.loads(task.metadata_json or "{}")
+            except (json.JSONDecodeError, TypeError):
+                meta = {}
+            if meta.get("calendar_event_id") == event_id:
+                return task
+
+    res_title = res.get("title", "")
+    task_canon = normalize_name(res_title)
+    if task_canon:
+        for task in all_tasks:
+            if task.canonical_name == task_canon:
+                return task
+
+    best_task: Optional[KnowledgeEntity] = None
+    best_score = 0.0
+    for task in all_tasks:
+        score = _task_similarity(res_title, task.name)
+        if score > best_score:
+            best_score = score
+            best_task = task
+
+    return best_task if best_score >= threshold else None
+
+
 def sync_meeting_to_knowledge_graph(
     db: Session,
     meeting_id: int,
     meeting_title: str,
     speakers: list[str],
     structured_report: dict,
-    resolutions: Optional[list[dict]] = None
+    resolutions: Optional[list[dict]] = None,
+    calendar_events: Optional[list[dict]] = None,
 ) -> dict:
     """Ingest a meeting and its structured report into the relational knowledge layer.
 
@@ -96,28 +223,32 @@ def sync_meeting_to_knowledge_graph(
     - BLOCKER entities + RAISED_IN relations
     - RESOLVES relations from work_resolver outputs
     """
+    created_counts = {"entities": 0, "relationships": 0}
+
     # 1. Meeting Node
-    meeting_entity = get_or_create_entity(
+    meeting_entity, created = _get_or_create_entity_with_status(
         db=db,
         entity_type="MEETING",
         name=meeting_title,
         source_meeting_id=meeting_id,
         description=structured_report.get("summary")
     )
-
-    created_counts = {"entities": 0, "relationships": 0}
+    if created:
+        created_counts["entities"] += 1
 
     # 2. People & Attendance
     person_entities = {}
     for speaker in speakers:
         if not speaker or speaker.lower() in {"unknown", "unassigned"}:
             continue
-        person = get_or_create_entity(
+        person, created = _get_or_create_entity_with_status(
             db=db,
             entity_type="PERSON",
             name=speaker,
             source_meeting_id=meeting_id
         )
+        if created:
+            created_counts["entities"] += 1
         person_entities[normalize_name(speaker)] = person
         create_relationship(
             db=db,
@@ -135,13 +266,15 @@ def sync_meeting_to_knowledge_graph(
         if not dec_text:
             continue
         evidence = dec.get("evidence", "")
-        dec_entity = get_or_create_entity(
+        dec_entity, created = _get_or_create_entity_with_status(
             db=db,
             entity_type="DECISION",
             name=dec_text,
             source_meeting_id=meeting_id,
             description=evidence
         )
+        if created:
+            created_counts["entities"] += 1
         create_relationship(
             db=db,
             source_id=dec_entity.id,
@@ -160,15 +293,21 @@ def sync_meeting_to_knowledge_graph(
         evidence = task.get("evidence", "")
         assignee = task.get("assignee") or task.get("owner")
         due_date = task.get("due_date") or task.get("deadline")
+        task_meta = {"due_date": due_date, "assignee": assignee}
+        matched_event_id = _match_calendar_event_id(task_title, calendar_events)
+        if matched_event_id is not None:
+            task_meta["calendar_event_id"] = matched_event_id
 
-        task_entity = get_or_create_entity(
+        task_entity, created = _get_or_create_entity_with_status(
             db=db,
             entity_type="TASK",
             name=task_title,
             source_meeting_id=meeting_id,
             description=task.get("description"),
-            metadata={"due_date": due_date, "assignee": assignee}
+            metadata=task_meta
         )
+        if created:
+            created_counts["entities"] += 1
 
         create_relationship(
             db=db,
@@ -198,13 +337,15 @@ def sync_meeting_to_knowledge_graph(
         if not issue:
             continue
         evidence = blocker.get("evidence", "")
-        blocker_entity = get_or_create_entity(
+        blocker_entity, created = _get_or_create_entity_with_status(
             db=db,
             entity_type="BLOCKER",
             name=issue,
             source_meeting_id=meeting_id,
             description=evidence
         )
+        if created:
+            created_counts["entities"] += 1
         create_relationship(
             db=db,
             source_id=blocker_entity.id,
@@ -218,14 +359,7 @@ def sync_meeting_to_knowledge_graph(
     # 6. Work Resolutions
     if resolutions:
         for res in resolutions:
-            res_title = res.get("title", "")
-            # Find the corresponding task entity
-            task_canon = normalize_name(res_title)
-            stmt = select(KnowledgeEntity).where(
-                KnowledgeEntity.entity_type == "TASK",
-                KnowledgeEntity.canonical_name == task_canon
-            )
-            matched_task = db.execute(stmt).scalars().first()
+            matched_task = _find_task_entity_for_resolution(db, res)
             if matched_task:
                 create_relationship(
                     db=db,
@@ -239,6 +373,49 @@ def sync_meeting_to_knowledge_graph(
 
     db.commit()
     return created_counts
+
+
+def delete_meeting_knowledge(db: Session, meeting_id: int) -> dict:
+    """Remove knowledge graph edges and orphaned entities created for a meeting.
+
+    Shared entities (e.g. a PERSON who also participated in other meetings, or a
+    TASK referenced by a RESOLVES edge from a later meeting) are preserved.
+    """
+    rel_result = db.execute(
+        delete(KnowledgeRelationship).where(
+            KnowledgeRelationship.source_meeting_id == meeting_id
+        )
+    )
+    deleted_relationships = rel_result.rowcount or 0
+    db.flush()
+
+    candidate_entities = list(
+        db.execute(
+            select(KnowledgeEntity).where(
+                KnowledgeEntity.source_meeting_id == meeting_id
+            )
+        ).scalars().all()
+    )
+
+    deleted_entities = 0
+    for entity in candidate_entities:
+        has_edge = db.execute(
+            select(KnowledgeRelationship.id).where(
+                or_(
+                    KnowledgeRelationship.source_id == entity.id,
+                    KnowledgeRelationship.target_id == entity.id,
+                )
+            ).limit(1)
+        ).first()
+        if not has_edge:
+            db.delete(entity)
+            deleted_entities += 1
+
+    db.flush()
+    return {
+        "deleted_relationships": deleted_relationships,
+        "deleted_entities": deleted_entities,
+    }
 
 
 def get_connected_knowledge(db: Session, entity_id: int) -> dict:

@@ -156,23 +156,44 @@ def meeting_query_endpoint(
             "sources": []
         }
 
-    # Generate answer using Groq
+    # Generate answer using Groq; fall back to rule-based Q&A if unavailable or empty
     try:
         answer = generate_answer(request.query, context)
     except APIError as exc:
         logger.warning("Groq API failed: %s", type(exc).__name__)
-        # Retain existing rule-based Q&A
-        fallback_context = request.context or [
-            json.dumps(record, default=str)
-            for record in context
+        answer = ""
+
+    if not answer:
+        fallback_context = [
+            t for t in request.context if isinstance(t, str) and t.strip()
         ]
-        result = answer_query(
-            request.query,
-            fallback_context
-        )
-        result["answer"] = (
-            "[Rule-based fallback]\n" + result["answer"]
-        )
+        for record in context:
+            record_type = record.get("type")
+            if record_type == "selected_meeting":
+                continue  # already included from request.context
+            if record_type == "knowledge_graph":
+                src = record.get("source") or {}
+                tgt = record.get("target") or {}
+                rel = record.get("relation_type", "")
+                line = (
+                    f"{src.get('name', '')} ({src.get('type', '')}) {rel} "
+                    f"{tgt.get('name', '')} ({tgt.get('type', '')})"
+                )
+                if record.get("evidence"):
+                    line += f' | Evidence: "{record["evidence"]}"'
+                fallback_context.append("Verified Knowledge Graph Facts:\n- " + line)
+                continue
+            snippet = (
+                record.get("evidence")
+                or record.get("transcript")
+                or record.get("description")
+            )
+            if snippet:
+                fallback_context.append(str(snippet))
+            else:
+                fallback_context.append(json.dumps(record, default=str))
+        result = answer_query(request.query, fallback_context)
+        result["answer"] = "[Rule-based fallback]\n" + result["answer"]
         return result
 
     # Build source references
@@ -257,16 +278,22 @@ async def get_meeting(meeting_id: int, db: Session = Depends(get_db)):
 
 @app.delete("/meetings/{meeting_id}", status_code=200)
 async def delete_meeting(meeting_id: int, db: Session = Depends(get_db)):
-    """Delete a meeting and clean up associated calendar events."""
+    """Delete a meeting and clean up associated calendar events and knowledge graph records."""
     from app.models import Meeting, CalendarEvent
+    from app.services.knowledge_service import delete_meeting_knowledge
     from sqlalchemy import delete as sa_delete
     meeting = db.get(Meeting, meeting_id)
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
     db.execute(sa_delete(CalendarEvent).where(CalendarEvent.source_meeting_id == meeting_id))
+    kg_deleted = delete_meeting_knowledge(db, meeting_id)
     db.delete(meeting)
     db.commit()
-    return {"message": "Meeting deleted successfully", "id": meeting_id}
+    return {
+        "message": "Meeting deleted successfully",
+        "id": meeting_id,
+        "knowledge_deleted": kg_deleted,
+    }
 
 
 @app.post("/meetings", status_code=201)
@@ -352,6 +379,7 @@ async def save_meeting(data: dict, db: Session = Depends(get_db)):
         resolved_event_ids.add(event_id)
 
     # 3. Auto-assign Action Items to Calendar
+    created_calendar_events = []
     for item in action_items:
         deadline = item.get("deadline") or item.get("when")
         if not deadline or str(deadline).lower() in ["tbd", "unknown", "none", "-"]:
@@ -375,7 +403,13 @@ async def save_meeting(data: dict, db: Session = Depends(get_db)):
             source_meeting_id=db_meeting.id,
             status="ACTIVE"
         )
-        crud.create_calendar_event(db, event_data)
+        created_event = crud.create_calendar_event(db, event_data)
+        created_calendar_events.append({
+            "id": created_event.id,
+            "title": created_event.title,
+            "owner": created_event.owner,
+            "date": created_event.date,
+        })
 
     # 4. Ingest into Relational Knowledge Layer
     from app.services.knowledge_service import sync_meeting_to_knowledge_graph
@@ -388,7 +422,8 @@ async def save_meeting(data: dict, db: Session = Depends(get_db)):
         meeting_title=meeting_title,
         speakers=speakers_list,
         structured_report=structured_report,
-        resolutions=detected_resolutions
+        resolutions=detected_resolutions,
+        calendar_events=created_calendar_events,
     )
 
     return {
@@ -505,26 +540,25 @@ async def knowledge_query_endpoint(
 
     if not answer_text:
         # Rule-based fallback using existing Q&A engine
-        enhanced_context = [r.get("transcript", "") for r in context if r.get("transcript")]
-        enhanced_context = [c for c in enhanced_context if c]
-        enhanced_context.extend(request.context[:5])
-
-        from app.services.meeting_qa import answer_query
-
-        result = answer_query(request.query, enhanced_context)
+        fallback_context = [c for c in context if isinstance(c, str) and c.strip()]
+        result = answer_query(request.question, fallback_context)
         answer_text = result.get(
             "answer",
             "The information is not available in the provided transcripts.",
         )
 
-        # Merge rule-based sources
-        seen_snippets = {s["snippet"] for s in sources}
+        # Merge rule-based sources without duplicating existing evidence
+        seen_evidence = {s.evidence for s in sources if s.evidence}
         for s in result.get("sources", []):
-            if s.get("snippet") and s["snippet"] not in seen_snippets:
+            snippet = s.get("snippet")
+            if snippet and snippet not in seen_evidence:
                 sources.append(
-                    {"meeting": s.get("meeting", "Knowledge Graph"), "snippet": s["snippet"][:300]}
+                    KnowledgeSource(
+                        meeting=s.get("meeting", "Knowledge Graph"),
+                        evidence=snippet[:300],
+                    )
                 )
-                seen_snippets.add(s["snippet"])
+                seen_evidence.add(snippet)
 
     return KnowledgeQueryResponse(answer=answer_text, sources=sources)
 

@@ -236,6 +236,7 @@ class CrossMeetingAnalysisResponse(BaseModel):
 
     answer: str
     cross_meeting_insights: str
+    conflicting_decisions: list[dict] = []
     sources: list[CrossMeetingSource] = []
 
 
