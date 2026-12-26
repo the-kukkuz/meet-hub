@@ -9,9 +9,11 @@ An intelligent meeting operations platform — upload transcripts and extract de
 - **Intelligence Extraction** — Prioritized, confidence-scored, deduplicated insights
 - **Sentiment Analysis** — Per-speaker sentiment timeline and tone detection
 - **Meeting Summaries** — High-level overview with key decisions and urgent actions
-- **Cross-Meeting Analysis** — Query patterns across multiple meetings
-- **Meeting Q&A** — Ask questions against transcript context
-- **Calendar Integration** — Auto-assign action items to a project calendar
+- **Cross-Meeting Analysis** — Query patterns and conflicting decisions across multiple meetings
+- **Meeting & Knowledge Q&A** — Ask questions grounded in transcript context and Knowledge Graph facts (Groq LLM with automatic rule-based fallback and clickable source citation chips)
+- **Knowledge Graph & Entity Explorer** — Relational entity/relationship layer (`MEETING`, `PERSON`, `DECISION`, `TASK`, `BLOCKER`) with verbatim evidence and `calendar_event_id` resolution linking
+- **Calendar Integration** — Auto-assign action items to a project calendar with cross-meeting work resolution (`ACTIVE` / `RESOLVED` / `CANCELLED`)
+- **Incognito Mode** — Opt-in temporary in-memory session (`X-Incognito-Session`) for isolated testing without modifying `app.db`
 
 ## Tech Stack
 
@@ -30,10 +32,12 @@ An intelligent meeting operations platform — upload transcripts and extract de
 ```bash
 cp .env.example .env
 uv sync --extra dev
-cd src && python -m uvicorn app.main:app --reload
+uv run uvicorn app.main:app --app-dir src --reload
 ```
 
-The API will be running at [http://localhost:8000](http://localhost:8000).
+The API and frontend will be running at [http://127.0.0.1:8000](http://127.0.0.1:8000) (Swagger docs at `/docs`).
+
+> Set `GROQ_API_KEY` in `.env` for LLM Q&A answers (`GROQ_BASE_URL=https://api.groq.com`, no `/openai/v1` suffix). Without a key, Q&A automatically uses the built-in rule-based fallback.
 
 > `uv sync` prunes packages that are not in the lock file. If the spaCy model
 > disappears, reinstall it with
@@ -99,7 +103,11 @@ meet-hub/
 │           ├── meeting_summary.py
 │           ├── meeting_qa.py
 │           ├── cross_meeting_analyzer.py
-│           └── structured_extractor.py
+│           ├── structured_extractor.py
+│           ├── knowledge_service.py
+│           ├── context_retriever.py
+│           ├── groq_service.py
+│           └── work_resolver.py
 ├── frontend/
 │   ├── index.html           # Dashboard UI
 │   ├── styles.css           # Styling
@@ -124,9 +132,18 @@ meet-hub/
 | `POST` | `/meetings/summary` | Generate meeting summary |
 | `POST` | `/meetings/cross-analyze` | Cross-meeting analysis |
 | `GET` | `/meetings` | List all meetings |
-| `POST` | `/meetings` | Save a processed meeting |
+| `GET` | `/meetings/{meeting_id}` | Get a single meeting |
+| `POST` | `/meetings` | Save a processed meeting, resolve calendar items & sync KG |
+| `DELETE` | `/meetings/{meeting_id}` | Delete meeting, its calendar events & orphaned KG records |
+| `GET` | `/knowledge/entities` | List KG entities (optional `type` filter) |
+| `GET` | `/knowledge/entity/{entity_id}` | Get entity connections & verbatim evidence |
+| `POST` | `/knowledge/query` | Q&A over KG facts & meeting transcript (with fallback) |
 | `GET` | `/calendar` | List calendar events |
 | `POST` | `/calendar` | Create calendar event |
+| `PATCH` | `/calendar/{event_id}/resolve` | Mark a calendar event resolved/cancelled |
+| `DELETE` | `/calendar/{event_id}` | Delete a calendar event |
+| `POST` | `/calendar/sync` | Rebuild missing calendar events from saved meetings |
+| `DELETE` | `/session/incognito` | Dispose temporary in-memory incognito session |
 
 ## Commands
 
