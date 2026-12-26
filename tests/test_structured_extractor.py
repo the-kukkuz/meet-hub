@@ -252,3 +252,14 @@ def test_typed_and_uploaded_transcripts_agree(client):
     ).json()
 
     assert json.dumps(typed, sort_keys=True) == json.dumps(uploaded, sort_keys=True)
+
+
+def test_past_tense_completion_is_not_extracted_as_a_new_task():
+    report = extract_structured_report(
+        "Bob: I already finished and completed the staging SSL certificates.\n"
+        "Priya: I am blocked waiting on legal sign-off.\n"
+        "Alice: I will send the updated roadmap tomorrow."
+    )
+    titles = [t["title"] for t in report["tasks"]]
+    assert len(titles) == 1
+    assert "roadmap" in titles[0].lower()

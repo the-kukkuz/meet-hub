@@ -262,3 +262,67 @@ def test_delete_meeting_cleans_up_knowledge_graph_preserving_shared_entities(cli
     assert "Meeting Alpha" not in names
     assert "Meeting Beta" in names
     assert "Alice" in names
+
+
+def test_header_labels_excluded_from_speakers_and_sentiment(client):
+    transcript = (
+        "Meeting: Q4 Mobile Beta Follow-up\n"
+        "Date: 2026-10-19\n"
+        "Alice: Let's delay the mobile beta launch.\n"
+        "Bob: I already finished the SSL certificates.\n"
+    )
+    proc = client.post("/transcripts/process", json={"transcript": transcript}).json()
+    assert proc["metadata"]["speakers"] == ["Alice", "Bob"]
+    assert any("delay" in d["decision"].lower() for d in proc["decisions"])
+
+    sent = client.post("/meetings/sentiment", json={"transcript": proc["clean_text"]}).json()
+    sent_speakers = [s["speaker"] for s in sent["speaker_summary"]]
+    assert "Meeting" not in sent_speakers
+    assert "Date" not in sent_speakers
+    assert sent_speakers == ["Alice", "Bob"]
+
+
+def test_incognito_session_is_isolated_and_clearable(client):
+    from app.database import get_db
+
+    # Remove the in-memory fixture override temporarily so get_db routing executes
+    saved_override = app.dependency_overrides.pop(get_db, None)
+    try:
+        headers_a = {"X-Incognito-Session": "incog-test-session-aaa111"}
+        headers_b = {"X-Incognito-Session": "incog-test-session-bbb222"}
+
+        # Save a meeting in session A
+        r_save = client.post(
+            "/meetings",
+            headers=headers_a,
+            json={
+                "title": "Secret Temp Sync",
+                "word_count": 10,
+                "speakers": ["Alice"],
+                "transcript": "Alice: We decided to test incognito mode.",
+                "processed_data": {"decisions": [], "action_items": []},
+            },
+        )
+        assert r_save.status_code == 201
+
+        # Visible in session A, invisible in session B
+        list_a = client.get("/meetings", headers=headers_a).json()
+        list_b = client.get("/meetings", headers=headers_b).json()
+        assert len(list_a) == 1
+        assert list_a[0]["title"] == "Secret Temp Sync"
+        assert len(list_b) == 0
+
+        # Clearing session A disposes it
+        r_clear = client.delete("/session/incognito", headers=headers_a)
+        assert r_clear.status_code == 200
+        assert r_clear.json()["cleared"] is True
+
+        # Session A is now empty again
+        list_a_after = client.get("/meetings", headers=headers_a).json()
+        assert len(list_a_after) == 0
+
+        # Clean up session B too
+        client.delete("/session/incognito", headers=headers_b)
+    finally:
+        if saved_override is not None:
+            app.dependency_overrides[get_db] = saved_override
