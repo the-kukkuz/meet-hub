@@ -21,6 +21,26 @@ from app.services.vector_store import FaissCollection, get_collection
 
 ENTITY_COLLECTION_NAME = "entities"
 
+# Lower number = higher retrieval priority (high-signal edges ahead of hub edges)
+_RELATION_PRIORITY: dict[str, int] = {
+    "OWNS": 0,
+    "BLOCKS": 0,
+    "RESOLVES": 0,
+    "CANCELS": 0,
+    "ALIAS_OF": 0,
+    "SAME_AS": 0,
+    "DECIDED_IN": 1,
+    "CREATED_IN": 1,
+    "RAISED_IN": 1,
+    "PARTICIPATED_IN": 2,
+    "TOPIC": 2,
+}
+_DEFAULT_REL_PRIORITY = 1
+
+
+def _relation_rank(relation_type: str) -> int:
+    return _RELATION_PRIORITY.get((relation_type or "").upper(), _DEFAULT_REL_PRIORITY)
+
 
 def format_entity_text(
     entity_type: str,
@@ -164,6 +184,7 @@ def retrieve_graph_facts(
     max_seeds: int = 5,
     max_hops: int = 2,
     max_facts: int = 25,
+    max_hub_edges: int = 6,
     relation_types: Optional[set[str] | list[str]] = None,
     meeting_id: Optional[int] = None,
     session_id: Optional[str] = None,
@@ -171,6 +192,10 @@ def retrieve_graph_facts(
     encoder: Optional[Callable[[list[str], bool], np.ndarray]] = None,
 ) -> list[dict]:
     """Semantic seed-node lookup followed by bounded k-hop BFS traversal.
+
+    Prioritizes high-signal edges (OWNS, BLOCKS, RESOLVES, CANCELS, ALIAS_OF)
+    ahead of structural MEETING hub edges (PARTICIPATED_IN, TOPIC), and caps
+    expansion per MEETING hub via ``max_hub_edges``.
 
     Falls back to keyword ``get_knowledge_facts_for_query`` when the FAISS
     entity index is empty (e.g. unindexed legacy databases).
@@ -201,13 +226,16 @@ def retrieve_graph_facts(
 
     allowed_rels = {r.upper() for r in relation_types} if relation_types else None
     max_hops = max(1, min(int(max_hops), 4))
+    max_hub_edges = max(1, int(max_hub_edges))
 
     # BFS over KnowledgeRelationship starting from semantic seed entities
     visited_nodes: dict[int, tuple[int, float]] = {}
+    node_types: dict[int, str] = {}
     queue: deque[tuple[int, int, float]] = deque()
     for seed in seeds:
         eid = int(seed["entity_id"])
         score = float(seed.get("score", 0.0))
+        node_types[eid] = str(seed.get("entity_type") or "").upper()
         if eid not in visited_nodes or score > visited_nodes[eid][1]:
             visited_nodes[eid] = (0, score)
             queue.append((eid, 0, score))
@@ -218,6 +246,12 @@ def retrieve_graph_facts(
         current_id, hop, seed_score = queue.popleft()
         if hop >= max_hops:
             continue
+
+        current_type = node_types.get(current_id)
+        if not current_type:
+            current_entity = db.get(KnowledgeEntity, current_id)
+            current_type = (current_entity.entity_type if current_entity else "").upper()
+            node_types[current_id] = current_type
 
         rel_stmt = select(KnowledgeRelationship).where(
             or_(
@@ -231,6 +265,12 @@ def retrieve_graph_facts(
             rel_stmt = rel_stmt.where(KnowledgeRelationship.source_meeting_id == meeting_id)
 
         rels = list(db.execute(rel_stmt).scalars().all())
+        # Rank high-signal edges ahead of hub/structural edges before applying caps
+        rels.sort(key=lambda r: (_relation_rank(r.relation_type), r.id))
+
+        if current_type == "MEETING":
+            rels = rels[:max_hub_edges]
+
         for rel in rels:
             edge_hop = hop + 1
             existing = collected_rels.get(rel.id)
@@ -279,5 +319,5 @@ def retrieve_graph_facts(
             "seed_score": round(seed_score, 4),
         })
 
-    facts.sort(key=lambda f: (f["hop"], -f["seed_score"]))
+    facts.sort(key=lambda f: (_relation_rank(f["relation_type"]), f["hop"], -f["seed_score"]))
     return facts[:max_facts]

@@ -218,3 +218,87 @@ def test_graph_retriever_bge_small_semantic_seed():
         assert seeds[0]["entity_id"] == 101
     finally:
         clear_incognito_vectors(sess)
+
+
+def test_graph_retriever_prioritizes_high_signal_edges_and_caps_meeting_hub(db_session):
+    sess = "incog-graph-hub-333"
+    clear_incognito_vectors(sess)
+    try:
+        # Large meeting with 8 speakers + decisions + tasks + blocker
+        speakers = [f"Speaker{i}" for i in range(8)]
+        report = {
+            "meeting_title": "Big All-Hands Sync",
+            "summary": "Large meeting.",
+            "decisions": [
+                {
+                    "decision": "Ship mobile beta on October 24",
+                    "evidence": "Speaker0: We decided to ship mobile beta on October 24.",
+                }
+            ],
+            "tasks": [
+                {
+                    "title": "Configure staging SSL certificates",
+                    "assignee": "Speaker1",
+                    "evidence": "Speaker1: I will configure staging SSL certificates.",
+                }
+            ],
+            "blockers": [
+                {
+                    "issue": "Mobile beta launch is blocked on legal sign-off",
+                    "evidence": "Speaker2: Mobile beta launch is blocked on legal sign-off.",
+                }
+            ],
+        }
+        sync_meeting_to_knowledge_graph(
+            db=db_session,
+            meeting_id=1,
+            meeting_title="Big All-Hands Sync",
+            speakers=speakers,
+            structured_report=report,
+            topics=["Security", "Mobile Beta"],
+        )
+
+        entities = [
+            {
+                "id": e.id,
+                "entity_type": e.entity_type,
+                "name": e.name,
+                "description": e.description,
+                "source_meeting_id": e.source_meeting_id,
+            }
+            for e in db_session.query(KnowledgeEntity).all()
+        ]
+        index_entities(entities, session_id=sess, encoder=_kw_encoder)
+
+        # Expanding from the MEETING hub directly should cap at max_hub_edges=6
+        # and exclude lower-priority PARTICIPATED_IN/TOPIC edges in favor of DECIDED_IN/CREATED_IN/RAISED_IN
+        hub_facts = retrieve_graph_facts(
+            db=db_session,
+            query="staging ssl beta launch",
+            max_seeds=1,
+            max_hops=1,
+            max_hub_edges=6,
+            session_id=sess,
+            encoder=_kw_encoder,
+        )
+        # Verify high-signal edges appear before structural/hub edges when default max_seeds=5
+        full_facts = retrieve_graph_facts(
+            db=db_session,
+            query="staging ssl beta launch",
+            max_seeds=5,
+            max_hops=2,
+            max_hub_edges=6,
+            session_id=sess,
+            encoder=_kw_encoder,
+        )
+        rels = [f["relation_type"] for f in full_facts]
+        assert "OWNS" in rels
+        assert "BLOCKS" in rels
+        # First returned facts should be high-signal (priority 0)
+        assert full_facts[0]["relation_type"] in {"OWNS", "BLOCKS", "RESOLVES", "CANCELS", "ALIAS_OF", "SAME_AS"}
+        # Meeting hub expansion itself must never exceed max_hub_edges
+        meeting_hub_edges = [f for f in full_facts if f["hop"] == 1 and (f["source"]["type"] == "MEETING" or f["target"]["type"] == "MEETING")]
+        assert len(hub_facts) <= 6
+        assert len(meeting_hub_edges) <= 6
+    finally:
+        clear_incognito_vectors(sess)
