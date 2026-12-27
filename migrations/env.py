@@ -1,21 +1,30 @@
 """Alembic migration environment configuration."""
 
 import os
+import sys
 from logging.config import fileConfig
+from pathlib import Path
 
 from alembic import context
 from dotenv import load_dotenv
 from sqlalchemy import engine_from_config, pool
 
-# Load environment variables
-load_dotenv()
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = PROJECT_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from app.settings import resolve_database_url  # noqa: E402
+
+# Load environment variables from project root .env regardless of cwd
+load_dotenv(PROJECT_ROOT / ".env")
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
 
-# Override sqlalchemy.url from environment
-config.set_main_option("sqlalchemy.url", os.getenv("DATABASE_URL", "sqlite:///./app.db"))
+# Override sqlalchemy.url deterministically relative to project root
+config.set_main_option("sqlalchemy.url", resolve_database_url(os.getenv("DATABASE_URL")))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.

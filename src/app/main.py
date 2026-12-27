@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, File, Request, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from groq import APIError
-from app.settings import get_settings
+from app.settings import PROJECT_ROOT, get_settings
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app import crud
@@ -51,7 +51,7 @@ from app.services import (
 
 logger = logging.getLogger(__name__)
 
-load_dotenv()
+load_dotenv(PROJECT_ROOT / ".env")
 
 
 @asynccontextmanager
