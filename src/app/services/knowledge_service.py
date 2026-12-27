@@ -212,6 +212,7 @@ def sync_meeting_to_knowledge_graph(
     structured_report: dict,
     resolutions: Optional[list[dict]] = None,
     calendar_events: Optional[list[dict]] = None,
+    topics: Optional[list[str]] = None,
 ) -> dict:
     """Ingest a meeting and its structured report into the relational knowledge layer.
 
@@ -220,8 +221,9 @@ def sync_meeting_to_knowledge_graph(
     - PERSON entities + PARTICIPATED_IN relations
     - DECISION entities + DECIDED_IN relations
     - TASK entities + CREATED_IN relations + OWNS relations
-    - BLOCKER entities + RAISED_IN relations
-    - RESOLVES relations from work_resolver outputs
+    - BLOCKER entities + RAISED_IN relations + BLOCKS relations (to matching tasks/decisions)
+    - TOPIC entities + TOPIC relations (when ``topics`` are supplied)
+    - RESOLVES / CANCELS relations from work_resolver outputs
     """
     created_counts = {"entities": 0, "relationships": 0}
 
@@ -261,6 +263,7 @@ def sync_meeting_to_knowledge_graph(
         created_counts["relationships"] += 1
 
     # 3. Decisions
+    meeting_decisions: list[KnowledgeEntity] = []
     for dec in structured_report.get("decisions", []):
         dec_text = dec.get("decision", "")
         if not dec_text:
@@ -275,6 +278,7 @@ def sync_meeting_to_knowledge_graph(
         )
         if created:
             created_counts["entities"] += 1
+        meeting_decisions.append(dec_entity)
         create_relationship(
             db=db,
             source_id=dec_entity.id,
@@ -286,6 +290,7 @@ def sync_meeting_to_knowledge_graph(
         created_counts["relationships"] += 1
 
     # 4. Tasks & Ownership
+    meeting_tasks: list[KnowledgeEntity] = []
     for task in structured_report.get("tasks", []):
         task_title = task.get("title") or task.get("task", "")
         if not task_title:
@@ -308,6 +313,7 @@ def sync_meeting_to_knowledge_graph(
         )
         if created:
             created_counts["entities"] += 1
+        meeting_tasks.append(task_entity)
 
         create_relationship(
             db=db,
@@ -331,7 +337,8 @@ def sync_meeting_to_knowledge_graph(
             )
             created_counts["relationships"] += 1
 
-    # 5. Blockers & Risks
+    # 5. Blockers & Risks (+ BLOCKS edges to overlapping tasks/decisions)
+    blockable_targets = meeting_tasks + meeting_decisions
     for blocker in structured_report.get("blockers", []):
         issue = blocker.get("issue", "")
         if not issue:
@@ -355,6 +362,44 @@ def sync_meeting_to_knowledge_graph(
             source_meeting_id=meeting_id
         )
         created_counts["relationships"] += 1
+
+        blocker_tokens = _token_set(f"{issue} {evidence}")
+        for target_entity in blockable_targets:
+            target_tokens = _token_set(target_entity.name)
+            if blocker_tokens and target_tokens and (blocker_tokens & target_tokens):
+                create_relationship(
+                    db=db,
+                    source_id=blocker_entity.id,
+                    target_id=target_entity.id,
+                    relation_type="BLOCKS",
+                    evidence=evidence,
+                    source_meeting_id=meeting_id,
+                )
+                created_counts["relationships"] += 1
+
+    # 5b. Topics (+ TOPIC edges from meeting)
+    if topics:
+        for topic_name in topics:
+            clean_topic = (topic_name or "").strip()
+            if not clean_topic:
+                continue
+            topic_entity, created = _get_or_create_entity_with_status(
+                db=db,
+                entity_type="TOPIC",
+                name=clean_topic,
+                source_meeting_id=meeting_id,
+            )
+            if created:
+                created_counts["entities"] += 1
+            create_relationship(
+                db=db,
+                source_id=meeting_entity.id,
+                target_id=topic_entity.id,
+                relation_type="TOPIC",
+                evidence=f"{meeting_title} covered {clean_topic}",
+                source_meeting_id=meeting_id,
+            )
+            created_counts["relationships"] += 1
 
     # 6. Work Resolutions
     if resolutions:
