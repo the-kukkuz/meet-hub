@@ -256,15 +256,46 @@ def meeting_query_endpoint(
     # Build source references
     sources = []
     for record in context:
+        record_type = record.get("type")
+        meeting_id = (
+            record.get("meeting_id")
+            or record.get("source_meeting_id")
+        )
+        if record_type == "knowledge_graph":
+            rel_type = record.get("relation_type") or ""
+            src = record.get("source") or {}
+            tgt = record.get("target") or {}
+            snippet = (
+                record.get("evidence")
+                or f"{src.get('name', '')} {rel_type} {tgt.get('name', '')}".strip()
+            )
+            label = (
+                f"Decision (Meeting #{meeting_id})"
+                if rel_type == "DECIDED_IN" and meeting_id
+                else (
+                    f"Knowledge Graph (Meeting #{meeting_id})"
+                    if meeting_id
+                    else "Knowledge Graph"
+                )
+            )
+            if snippet:
+                sources.append({"meeting": label, "snippet": str(snippet)[:300]})
+            continue
+        if record_type == "calendar_event":
+            cal_title = record.get("title") or "Calendar task"
+            cal_status = record.get("status") or "ACTIVE"
+            cal_owner = record.get("owner") or "Unassigned"
+            cal_due = record.get("deadline") or "unscheduled"
+            sources.append({
+                "meeting": f"Calendar (Meeting #{meeting_id})" if meeting_id else "Calendar",
+                "snippet": f"{cal_title} — {cal_owner}, due {cal_due} [{cal_status}]"[:300],
+            })
+            continue
         snippet = (
             record.get("evidence")
             or record.get("text")
             or record.get("transcript")
             or record.get("description")
-        )
-        meeting_id = (
-            record.get("meeting_id")
-            or record.get("source_meeting_id")
         )
         if snippet:
             sources.append({

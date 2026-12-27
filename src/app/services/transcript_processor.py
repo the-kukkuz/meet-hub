@@ -142,6 +142,26 @@ def _resolve_deadline(raw: str, meeting_date: Optional[str]) -> str:
         except ValueError:
             pass
 
+    # Month + day without explicit year (e.g. "by November 10", "starting November 11")
+    written_no_year = re.search(
+        r'(january|february|march|april|may|june|july|august|'
+        r'september|october|november|december)\s+(\d{1,2})(?:st|nd|rd|th)?\b',
+        raw_stripped,
+    )
+    if written_no_year:
+        try:
+            month_num = int(_month_to_num(written_no_year.group(1)))
+            day_num = int(written_no_year.group(2))
+            d = datetime(anchor.year, month_num, day_num)
+            diff_days = (d - anchor).days
+            if diff_days < -183:
+                d = datetime(anchor.year + 1, month_num, day_num)
+            elif diff_days > 183:
+                d = datetime(anchor.year - 1, month_num, day_num)
+            return d.strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
     numeric = re.search(r'(\d{1,2})[/-](\d{1,2})[/-](\d{4})', raw_stripped)
     if numeric:
         try:

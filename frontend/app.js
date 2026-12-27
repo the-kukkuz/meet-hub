@@ -569,19 +569,28 @@ function renderMonthGrid(items, currentMonthDate, today) {
     const key = formatDateKey(cellDate);
     const dayTasks = dateMap.get(key) || [];
     const isToday = dayDiff(cellDate, today) === 0;
-    const hasHighPrio = dayTasks.some(t => priorityOf(t.event) === 'HIGH' && (t.event.status || 'ACTIVE') === 'ACTIVE');
+    const activeCount = dayTasks.filter(t => (t.event.status || 'ACTIVE').toUpperCase() === 'ACTIVE').length;
+    const resolvedCount = dayTasks.filter(t => {
+      const s = (t.event.status || 'ACTIVE').toUpperCase();
+      return s === 'RESOLVED' || s === 'CANCELLED';
+    }).length;
 
     const cell = document.createElement('div');
     cell.className = `cal-day-cell ${isOtherMonth ? 'other-month' : ''} ${isToday ? 'is-today' : ''} ${dayTasks.length > 0 ? 'has-events' : ''}`;
     cell.setAttribute('role', 'button');
     cell.setAttribute('tabindex', '0');
 
-    // Header with Day number and optional task badge
+    // Header with Day number and circular active (red) / resolved (green) count badges
+    const badgesHtml = [
+      activeCount > 0 ? `<span class="cal-day-badge badge-active" title="${activeCount} active awaiting resolution">${activeCount}</span>` : '',
+      resolvedCount > 0 ? `<span class="cal-day-badge badge-resolved" title="${resolvedCount} resolved">${resolvedCount}</span>` : '',
+    ].filter(Boolean).join('');
+
     const header = document.createElement('div');
     header.className = 'cal-cell-header';
     header.innerHTML = `
       <span class="cal-day-num">${cellDate.getDate()}</span>
-      ${dayTasks.length > 0 ? `<span class="cal-day-badge ${hasHighPrio ? 'has-high' : ''}">${dayTasks.length}</span>` : ''}
+      ${badgesHtml ? `<div class="cal-day-badges">${badgesHtml}</div>` : ''}
     `;
     cell.appendChild(header);
 

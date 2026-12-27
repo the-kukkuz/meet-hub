@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -21,6 +21,7 @@ class Meeting(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     date: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    meeting_seq: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     word_count: Mapped[int] = mapped_column(Integer, default=0)
     speakers: Mapped[str] = mapped_column(Text)  # JSON string of speakers
     transcript: Mapped[str] = mapped_column(Text)
@@ -88,11 +89,23 @@ class KnowledgeRelationship(Base):
     target_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("knowledge_entities.id", ondelete="CASCADE"), index=True, nullable=False
     )
-    relation_type: Mapped[str] = mapped_column(String(50), index=True, nullable=False)  # OWNS, DECIDED_IN, RAISED_IN, BLOCKS, RESOLVES, PARTICIPATED_IN, TOPIC, ALIAS_OF, SAME_AS
+    relation_type: Mapped[str] = mapped_column(String(50), index=True, nullable=False)  # OWNS, DECIDED_IN, RAISED_IN, BLOCKS, RESOLVES, SUPERSEDES, REVISES, CANCELS, PARTICIPATED_IN, TOPIC, ALIAS_OF, SAME_AS
     evidence: Mapped[str | None] = mapped_column(Text, nullable=True)  # Verbatim quote anchoring this relationship
     source_meeting_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("meetings.id", ondelete="CASCADE"), nullable=True, index=True
     )
+    # Phase 2A: Temporal Bi-State KG & Lightweight Provenance columns
+    valid_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    valid_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(30), default="ACTIVE", server_default="ACTIVE", index=True, nullable=False
+    )  # ACTIVE | SUPERSEDED | REVISED | RESOLVED | CANCELLED
+    superseded_by_rel_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("knowledge_relationships.id", ondelete="SET NULL"), nullable=True
+    )
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    span_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    span_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
