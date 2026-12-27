@@ -7,11 +7,326 @@ populating the relational knowledge layer (KnowledgeEntity and KnowledgeRelation
 import json
 import re
 from difflib import SequenceMatcher
-from typing import Optional
+from pathlib import Path
+from typing import Callable, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, delete
 
 from app.models import KnowledgeEntity, KnowledgeRelationship, Meeting
+
+
+# Configurable per-entity-type hybrid resolution thresholds
+# (locked for BAAI/bge-small-en-v1.5; MEETING uses exact match only)
+DEFAULT_RESOLUTION_THRESHOLDS: dict[str, dict[str, float]] = {
+    "TASK": {"auto_merge": 0.90, "alias_min": 0.78},
+    "DECISION": {"auto_merge": 0.90, "alias_min": 0.78},
+    "BLOCKER": {"auto_merge": 0.90, "alias_min": 0.78},
+    "TOPIC": {"auto_merge": 0.90, "alias_min": 0.78},
+    "PERSON": {"auto_merge": 0.90, "alias_min": 0.78},
+    "MEETING": {"auto_merge": 1.01, "alias_min": 1.01},  # exact canonical match only
+}
+
+_NEGATION_TOKENS = frozenset({
+    "not", "no", "never", "neither", "none", "without", "cannot", "can't",
+    "won't", "don't", "doesn't", "didn't", "isn't", "aren't", "wasn't",
+    "cancel", "cancelled", "canceled", "delay", "delayed", "defer", "deferred",
+    "postpone", "postponed", "reject", "rejected", "drop", "dropped", "blocked",
+})
+
+_DATE_RE = re.compile(
+    r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}"
+    r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}"
+    r"|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
+    r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+    r"|today|tomorrow|q[1-4])\b",
+    re.IGNORECASE,
+)
+
+_NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
+
+
+def get_resolution_thresholds(entity_type: str) -> dict[str, float]:
+    """Return configurable (auto_merge, alias_min) thresholds for ``entity_type``."""
+    return dict(
+        DEFAULT_RESOLUTION_THRESHOLDS.get(
+            (entity_type or "").upper(),
+            {"auto_merge": 0.90, "alias_min": 0.78},
+        )
+    )
+
+
+def _extract_guardrail_signature(text: str) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Extract (numbers, dates, negation_tokens) used to block unsafe auto-merges."""
+    lower = (text or "").lower()
+    numbers = frozenset(_NUMBER_RE.findall(lower))
+    dates = frozenset(m.group(0).lower() for m in _DATE_RE.finditer(lower))
+    words = re.findall(r"[a-z']+", lower)
+    negations = frozenset(w for w in words if w in _NEGATION_TOKENS)
+    return numbers, dates, negations
+
+
+def _guardrails_allow_merge(text_a: str, text_b: str) -> tuple[bool, Optional[str]]:
+    """Block auto-merge when key numbers, dates, or negation polarity differ."""
+    nums_a, dates_a, negs_a = _extract_guardrail_signature(text_a)
+    nums_b, dates_b, negs_b = _extract_guardrail_signature(text_b)
+
+    if dates_a != dates_b:
+        return False, "date_mismatch"
+    if nums_a != nums_b:
+        return False, "number_mismatch"
+    if negs_a != negs_b:
+        return False, "negation_mismatch"
+    return True, None
+
+
+def _record_alias_provenance(
+    entity: KnowledgeEntity,
+    mention: str,
+    source_meeting_id: Optional[int],
+    score: float,
+    lexical_score: float,
+    semantic_score: float,
+    method: str,
+) -> None:
+    """Append original surface mention to metadata_json['aliases'] for reversibility."""
+    try:
+        meta = json.loads(entity.metadata_json or "{}")
+    except (json.JSONDecodeError, TypeError):
+        meta = {}
+    aliases = meta.get("aliases")
+    if not isinstance(aliases, list):
+        aliases = []
+
+    norm_mention = normalize_name(mention)
+    already_recorded = any(
+        normalize_name(a.get("name", "")) == norm_mention
+        and a.get("source_meeting_id") == source_meeting_id
+        for a in aliases
+        if isinstance(a, dict)
+    )
+    if not already_recorded and norm_mention != entity.canonical_name:
+        aliases.append({
+            "name": mention.strip(),
+            "source_meeting_id": source_meeting_id,
+            "score": round(float(score), 4),
+            "lexical": round(float(lexical_score), 4),
+            "semantic": round(float(semantic_score), 4),
+            "method": method,
+        })
+        meta["aliases"] = aliases
+        entity.metadata_json = json.dumps(meta)
+
+
+def resolve_entity_hybrid(
+    db: Session,
+    entity_type: str,
+    name: str,
+    source_meeting_id: Optional[int] = None,
+    description: Optional[str] = None,
+    metadata: Optional[dict] = None,
+    thresholds: Optional[dict[str, float]] = None,
+    session_id: Optional[str] = None,
+    persist_dir: Optional[Path] = None,
+    encoder: Optional[Callable] = None,
+) -> dict:
+    """Multi-stage same-type entity resolution with reversible provenance.
+
+    Stages:
+    1. Exact canonical_name match (same entity_type).
+    2. Semantic candidate lookup via FAISS entity index (same entity_type) +
+       lexical Jaccard similarity.
+    3. Decision:
+       - ``>= auto_merge`` (default 0.90) AND guardrails pass → merge into existing
+         entity, recording the original mention in ``metadata_json['aliases']``.
+       - ``>= auto_merge`` BUT guardrails block (number/date/negation mismatch) →
+         create new entity and link with ``ALIAS_OF`` noting ``merge_blocked:<reason>``.
+       - ``alias_min <= score < auto_merge`` (default 0.78–0.90) → create new entity
+         and link with ``ALIAS_OF`` edge storing confidence score.
+       - Otherwise → create standalone new entity.
+
+    Returns ``{"entity": KnowledgeEntity, "created": bool, "action": str,
+    "matched_entity_id": int | None, "score": float | None, "blocked_reason": str | None}``.
+    """
+    etype = (entity_type or "").upper()
+    canon = normalize_name(name)
+    cfg = thresholds or get_resolution_thresholds(etype)
+    auto_merge_th = float(cfg.get("auto_merge", 0.90))
+    alias_min_th = float(cfg.get("alias_min", 0.78))
+
+    # Stage 1: Exact canonical match (same type)
+    exact = db.execute(
+        select(KnowledgeEntity).where(
+            KnowledgeEntity.entity_type == etype,
+            KnowledgeEntity.canonical_name == canon,
+        )
+    ).scalars().first()
+    if exact:
+        if metadata:
+            current_meta = json.loads(exact.metadata_json or "{}")
+            merged_meta = {**current_meta, **{k: v for k, v in metadata.items() if v is not None}}
+            if merged_meta != current_meta:
+                exact.metadata_json = json.dumps(merged_meta)
+                db.flush()
+        return {
+            "entity": exact,
+            "created": False,
+            "action": "exact_match",
+            "matched_entity_id": exact.id,
+            "score": 1.0,
+            "blocked_reason": None,
+        }
+
+    # Stage 2: Semantic + lexical lookup against same-type entities
+    best_candidate: Optional[KnowledgeEntity] = None
+    best_score = 0.0
+    best_lex = 0.0
+    best_sem = 0.0
+
+    if auto_merge_th <= 1.0 or alias_min_th <= 1.0:
+        from app.services.graph_retriever import format_entity_text, search_seed_entities
+
+        query_text = format_entity_text(etype, name, description)
+        seeds = search_seed_entities(
+            query=query_text,
+            top_k=5,
+            entity_types={etype},
+            session_id=session_id,
+            persist_dir=persist_dir,
+            encoder=encoder,
+        )
+        for seed in seeds:
+            cand_id = seed.get("entity_id")
+            if cand_id is None:
+                continue
+            cand = db.get(KnowledgeEntity, int(cand_id))
+            if not cand or cand.entity_type != etype:
+                continue
+            sem_score = float(seed.get("score", 0.0))
+            ta, tb = _token_set(name), _token_set(cand.name)
+            lex_score = (len(ta & tb) / len(ta | tb)) if (ta and tb) else 0.0
+            if sem_score > best_score:
+                best_score = sem_score
+                best_lex = lex_score
+                best_sem = sem_score
+                best_candidate = cand
+
+    # Stage 3: Auto-merge vs ALIAS_OF vs new entity
+    if best_candidate is not None and best_score >= auto_merge_th:
+        allowed, blocked_reason = _guardrails_allow_merge(name, best_candidate.name)
+        if allowed:
+            if metadata:
+                try:
+                    current_meta = json.loads(best_candidate.metadata_json or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    current_meta = {}
+                for k, v in metadata.items():
+                    if v is not None and k not in current_meta:
+                        current_meta[k] = v
+                best_candidate.metadata_json = json.dumps(current_meta)
+            _record_alias_provenance(
+                best_candidate,
+                mention=name,
+                source_meeting_id=source_meeting_id,
+                score=best_score,
+                lexical_score=best_lex,
+                semantic_score=best_sem,
+                method="hybrid_auto_merge",
+            )
+            db.flush()
+            return {
+                "entity": best_candidate,
+                "created": False,
+                "action": "auto_merged",
+                "matched_entity_id": best_candidate.id,
+                "score": round(best_score, 4),
+                "blocked_reason": None,
+            }
+
+        # Guardrail blocked unsafe auto-merge → keep separate + ALIAS_OF edge
+        new_meta = dict(metadata or {})
+        new_meta["merge_blocked_reason"] = blocked_reason
+        new_entity = KnowledgeEntity(
+            entity_type=etype,
+            name=name.strip(),
+            canonical_name=canon,
+            description=description,
+            source_meeting_id=source_meeting_id,
+            metadata_json=json.dumps(new_meta),
+        )
+        db.add(new_entity)
+        db.flush()
+        create_relationship(
+            db=db,
+            source_id=new_entity.id,
+            target_id=best_candidate.id,
+            relation_type="ALIAS_OF",
+            evidence=(
+                f"Hybrid match confidence={best_score:.3f} "
+                f"(semantic={best_sem:.3f}, lexical={best_lex:.3f}, "
+                f"merge_blocked={blocked_reason})"
+            ),
+            source_meeting_id=source_meeting_id,
+        )
+        return {
+            "entity": new_entity,
+            "created": True,
+            "action": "alias_linked_guardrail",
+            "matched_entity_id": best_candidate.id,
+            "score": round(best_score, 4),
+            "blocked_reason": blocked_reason,
+        }
+
+    # Ambiguous band: keep separate and link with ALIAS_OF
+    if best_candidate is not None and best_score >= alias_min_th:
+        new_entity = KnowledgeEntity(
+            entity_type=etype,
+            name=name.strip(),
+            canonical_name=canon,
+            description=description,
+            source_meeting_id=source_meeting_id,
+            metadata_json=json.dumps(metadata or {}),
+        )
+        db.add(new_entity)
+        db.flush()
+        create_relationship(
+            db=db,
+            source_id=new_entity.id,
+            target_id=best_candidate.id,
+            relation_type="ALIAS_OF",
+            evidence=(
+                f"Hybrid match confidence={best_score:.3f} "
+                f"(semantic={best_sem:.3f}, lexical={best_lex:.3f})"
+            ),
+            source_meeting_id=source_meeting_id,
+        )
+        return {
+            "entity": new_entity,
+            "created": True,
+            "action": "alias_linked",
+            "matched_entity_id": best_candidate.id,
+            "score": round(best_score, 4),
+            "blocked_reason": None,
+        }
+
+    # No sufficiently close match → create standalone entity
+    new_entity = KnowledgeEntity(
+        entity_type=etype,
+        name=name.strip(),
+        canonical_name=canon,
+        description=description,
+        source_meeting_id=source_meeting_id,
+        metadata_json=json.dumps(metadata or {}),
+    )
+    db.add(new_entity)
+    db.flush()
+    return {
+        "entity": new_entity,
+        "created": True,
+        "action": "created",
+        "matched_entity_id": None,
+        "score": round(best_score, 4) if best_candidate is not None else None,
+        "blocked_reason": None,
+    }
 
 
 def normalize_name(name: str) -> str:
