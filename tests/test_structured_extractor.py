@@ -252,3 +252,70 @@ def test_typed_and_uploaded_transcripts_agree(client):
     ).json()
 
     assert json.dumps(typed, sort_keys=True) == json.dumps(uploaded, sort_keys=True)
+
+
+def test_past_tense_completion_is_not_extracted_as_a_new_task():
+    report = extract_structured_report(
+        "Bob: I already finished and completed the staging SSL certificates.\n"
+        "Priya: I am blocked waiting on legal sign-off.\n"
+        "Alice: I will send the updated roadmap tomorrow."
+    )
+    titles = [t["title"] for t in report["tasks"]]
+    assert len(titles) == 1
+    assert "roadmap" in titles[0].lower()
+
+
+def test_first_person_assignee_after_greeting_lead_in():
+    transcript = (
+        "Meeting: Cloud Billing Cutover\n"
+        "Date: 2026-11-01\n"
+        "Elena: Good catch. I will flag the billing alert threshold by November 10.\n"
+        "David: Yes, I will deliver the compliance review by November 14.\n"
+    )
+    report = extract_structured_report(transcript)
+    by_assignee = {t["assignee"]: t for t in report["tasks"]}
+    assert "Elena" in by_assignee
+    assert by_assignee["Elena"]["due_date"] == "2026-11-10"
+    assert "David" in by_assignee
+    assert by_assignee["David"]["due_date"] == "2026-11-14"
+
+
+def test_starting_month_day_deadline_extracts_iso_date():
+    transcript = (
+        "Meeting: Cloud Billing Cutover\n"
+        "Date: 2026-11-01\n"
+        "Marcus: I will monitor the dual-write pipeline starting November 11.\n"
+    )
+    report = extract_structured_report(transcript)
+    assert len(report["tasks"]) == 1
+    assert report["tasks"][0]["assignee"] == "Marcus"
+    assert report["tasks"][0]["due_date"] == "2026-11-11"
+
+
+def test_blocker_inside_task_is_split_and_cleaned():
+    transcript = (
+        "Meeting: Cloud Billing Cutover\n"
+        "Date: 2026-11-01\n"
+        "Elena: I will take ownership of payment reconciliation, though payment reconciliation is currently blocked by missing invoice webhooks.\n"
+        "Marcus: Heads up—the staging database is read-only right now.\n"
+    )
+    report = extract_structured_report(transcript)
+    assert len(report["tasks"]) == 1
+    assert report["tasks"][0]["assignee"] == "Elena"
+    assert "though" not in report["tasks"][0]["title"].lower()
+
+    issues = [b["issue"] for b in report["blockers"]]
+    assert any("blocked by missing invoice webhooks" in i.lower() for i in issues)
+    assert all(not i.lower().startswith("heads up") for i in issues)
+
+
+def test_third_person_ownership_handoff_cue():
+    transcript = (
+        "Meeting: Cloud Billing Cutover\n"
+        "Date: 2026-11-01\n"
+        "Elena: David from Legal has taken ownership of the compliance sign-off.\n"
+    )
+    report = extract_structured_report(transcript)
+    assert len(report["tasks"]) == 1
+    assert report["tasks"][0]["assignee"] == "David"
+    assert "compliance sign-off" in report["tasks"][0]["title"].lower()

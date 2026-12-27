@@ -142,6 +142,26 @@ def _resolve_deadline(raw: str, meeting_date: Optional[str]) -> str:
         except ValueError:
             pass
 
+    # Month + day without explicit year (e.g. "by November 10", "starting November 11")
+    written_no_year = re.search(
+        r'(january|february|march|april|may|june|july|august|'
+        r'september|october|november|december)\s+(\d{1,2})(?:st|nd|rd|th)?\b',
+        raw_stripped,
+    )
+    if written_no_year:
+        try:
+            month_num = int(_month_to_num(written_no_year.group(1)))
+            day_num = int(written_no_year.group(2))
+            d = datetime(anchor.year, month_num, day_num)
+            diff_days = (d - anchor).days
+            if diff_days < -183:
+                d = datetime(anchor.year + 1, month_num, day_num)
+            elif diff_days > 183:
+                d = datetime(anchor.year - 1, month_num, day_num)
+            return d.strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
     numeric = re.search(r'(\d{1,2})[/-](\d{1,2})[/-](\d{4})', raw_stripped)
     if numeric:
         try:
@@ -202,9 +222,12 @@ def detect_speakers(clean_text: str) -> list[str]:
         return ["Unknown"]
 
     _LABEL_PREFIXES = {
-        'transcript', 'subtitle', 'caption', 'note',
+        'transcript', 'subtitle', 'caption', 'note', 'notes',
         'action item', 'task', 'todo', 'to-do',
         'decision', 'agreed', 'summary', 'update',
+        'meeting', 'date', 'agenda', 'topic', 'subject', 'title',
+        'attendees', 'participants', 'risk', 'risks', 'blocker', 'blockers',
+        'question', 'questions', 'issue', 'issues',
     }
 
     seen: set[str] = set()
@@ -287,6 +310,7 @@ def extract_decisions(clean_text: str) -> list[dict]:
         r'(?:we|the team|everyone)\s+(?:decided|agreed|will|shall|resolved|finalized|confirmed)\s+(?:that|to)?\s+([^.]+)',
         r'(?:it was|it\'s)\s+(?:decided|agreed|confirmed)\s+that\s+([^.]+)',
         r'(?:let\'s|let us)\s+(?:go ahead with|finalize|confirm|proceed with)\s+([^.]+)',
+        r'(?:let\'s|let us)\s+((?:delay|postpone|defer|cancel|drop|hold|pause|ship|launch)\s+[^.]+)',
         r'(?:the\s+)?(?:final\s+)?decision\s*(?:is|:)\s*:?\s*([^.\n!?]+)',
         r'agreed\s*:\s*([^.]+)',
         r'(?:going forward|from now on),\s*(?:we will|let\'s)\s+([^.]+)',

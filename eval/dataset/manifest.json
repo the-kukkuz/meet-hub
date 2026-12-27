@@ -1,0 +1,20 @@
+{
+  "version": "v1.0-frozen",
+  "description": "Frozen multi-meeting benchmark (8 chronological meetings M1-M8 across 2 project arcs, 24 QA items across 5 categories) for Phase 1B baseline and Phase 2A/3 ablations.",
+  "embedding_model_reference": "BAAI/bge-small-en-v1.5",
+  "counts": {
+    "meetings": 8,
+    "queries": 24
+  },
+  "categories": {
+    "semantic_paraphrase": 5,
+    "multi_hop_ownership_blocker": 5,
+    "current_state_temporal": 5,
+    "historical_audit_drift": 5,
+    "negative_guardrail": 4
+  },
+  "checksums": {
+    "meetings.jsonl": "9ab2c090a2f1a2f798c547cff4ab099c9beeb197098cf50d4ccd8394daa17004",
+    "queries.jsonl": "7aeac33a642e10dc063dbdbf9975217d5ab64d5d05b7790ca21161c7997ae51f"
+  }
+}

@@ -20,6 +20,8 @@ dependencies = [
     "python-multipart>=0.0.9",
     "spacy>=3.7.0",
     "groq",
+    "sentence-transformers>=3.0.0",
+    "faiss-cpu>=1.8.0",
 ]
 
 [project.optional-dependencies]

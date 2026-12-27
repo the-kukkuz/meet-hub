@@ -8,14 +8,20 @@ from dotenv import load_dotenv
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Depends, File, UploadFile, HTTPException
+from fastapi import FastAPI, Depends, File, Request, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from groq import APIError
 from app.settings import get_settings
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app import crud
-from app.database import get_db, init_db
+from app.database import (
+    INCOGNITO_HEADER,
+    _is_valid_incognito_id,
+    clear_incognito_session,
+    get_db,
+    init_db,
+)
 from app.schemas import (
     TranscriptProcessRequest, TranscriptProcessResponse,
     MeetingQueryRequest, MeetingQueryResponse,
@@ -30,6 +36,13 @@ from app.schemas import (
 
 from app.services.groq_service import generate_answer
 from app.services.context_retriever import retrieve_context
+from app.services.chunker import chunk_meeting_transcript
+from app.services.vector_store import (
+    add_chunks,
+    clear_incognito_vectors,
+    delete_meeting_chunks,
+)
+from app.services.graph_retriever import delete_entity_vectors, index_entities
 from app.services import (
     process_transcript, answer_query, analyze_transcript_sentiment,
     generate_summary, analyze_cross_meeting_query, extract_intelligence,
@@ -73,6 +86,21 @@ from fastapi.responses import FileResponse
 async def health():
     """Health check endpoint."""
     return {"status": "healthy"}
+
+
+def _get_incognito_session_id(request: Request) -> str | None:
+    """Return validated X-Incognito-Session ID or None for normal mode."""
+    session_id = request.headers.get(INCOGNITO_HEADER)
+    return session_id if _is_valid_incognito_id(session_id) else None
+
+
+@app.delete("/session/incognito", status_code=200)
+async def clear_incognito_endpoint(request: Request):
+    """Dispose the ephemeral in-memory database and FAISS vectors for an incognito session."""
+    session_id = request.headers.get(INCOGNITO_HEADER)
+    db_cleared = clear_incognito_session(session_id)
+    vec_cleared = clear_incognito_vectors(session_id if _is_valid_incognito_id(session_id) else None)
+    return {"cleared": db_cleared or vec_cleared, "db_cleared": db_cleared, "vectors_cleared": vec_cleared}
 
 
 # Transcript processing endpoints
@@ -126,14 +154,22 @@ async def analyze_transcript_file_endpoint(file: UploadFile = File(...)):
 @app.post("/meetings/query", response_model=MeetingQueryResponse)
 def meeting_query_endpoint(
     request: MeetingQueryRequest,
+    http_request: Request,
     db: Session = Depends(get_db)
 ):
-    # Retrieve stored meeting information
-    context = retrieve_context(db, request.query)
+    incog_id = _get_incognito_session_id(http_request)
+    # Retrieve stored meeting information via Dual RAG (or requested ablation mode)
+    context = retrieve_context(
+        db,
+        request.query,
+        mode=request.mode,
+        session_id=incog_id,
+    )
     # Include selected meeting transcripts
     selected_context = [
         {
             "type": "selected_meeting",
+            "source_tag": "selected_meeting",
             "transcript": transcript
         }
         for transcript in request.context
@@ -156,36 +192,110 @@ def meeting_query_endpoint(
             "sources": []
         }
 
-    # Generate answer using Groq
+    # Generate answer using Groq; fall back to rule-based Q&A if unavailable or empty
     try:
         answer = generate_answer(request.query, context)
     except APIError as exc:
         logger.warning("Groq API failed: %s", type(exc).__name__)
-        # Retain existing rule-based Q&A
-        fallback_context = request.context or [
-            json.dumps(record, default=str)
-            for record in context
+        answer = ""
+
+    if not answer:
+        fallback_context = [
+            t for t in request.context if isinstance(t, str) and t.strip()
         ]
-        result = answer_query(
-            request.query,
-            fallback_context
-        )
-        result["answer"] = (
-            "[Rule-based fallback]\n" + result["answer"]
-        )
+        for record in context:
+            record_type = record.get("type")
+            if record_type == "selected_meeting":
+                continue  # already included from request.context
+            if record_type == "knowledge_graph":
+                src = record.get("source") or {}
+                tgt = record.get("target") or {}
+                rel = record.get("relation_type", "")
+                line = (
+                    f"{src.get('name', '')} ({src.get('type', '')}) {rel} "
+                    f"{tgt.get('name', '')} ({tgt.get('type', '')})"
+                )
+                if record.get("evidence"):
+                    line += f' | Evidence: "{record["evidence"]}"'
+                fallback_context.append("Verified Knowledge Graph Facts:\n- " + line)
+                continue
+            snippet = (
+                record.get("text")
+                or record.get("evidence")
+                or record.get("transcript")
+                or record.get("description")
+            )
+            if snippet:
+                fallback_context.append(str(snippet))
+            else:
+                fallback_context.append(json.dumps(record, default=str))
+        result = answer_query(request.query, fallback_context)
+        if not result.get("sources") and context:
+            # Preserve semantically retrieved Dual RAG sources even when keyword fallback misses
+            result["sources"] = [
+                {
+                    "meeting": (
+                        f"Meeting #{r.get('meeting_id') or r.get('source_meeting_id')}"
+                        if (r.get("meeting_id") or r.get("source_meeting_id"))
+                        else r.get("title", "Retrieved context")
+                    ),
+                    "snippet": str(
+                        r.get("evidence")
+                        or r.get("text")
+                        or r.get("transcript")
+                        or r.get("description")
+                        or ""
+                    )[:300],
+                }
+                for r in context[:5]
+                if (r.get("evidence") or r.get("text") or r.get("transcript") or r.get("description"))
+            ]
+        result["answer"] = "[Rule-based fallback]\n" + result["answer"]
         return result
 
     # Build source references
     sources = []
     for record in context:
-        snippet = (
-            record.get("evidence")
-            or record.get("transcript")
-            or record.get("description")
-        )
+        record_type = record.get("type")
         meeting_id = (
             record.get("meeting_id")
             or record.get("source_meeting_id")
+        )
+        if record_type == "knowledge_graph":
+            rel_type = record.get("relation_type") or ""
+            src = record.get("source") or {}
+            tgt = record.get("target") or {}
+            snippet = (
+                record.get("evidence")
+                or f"{src.get('name', '')} {rel_type} {tgt.get('name', '')}".strip()
+            )
+            label = (
+                f"Decision (Meeting #{meeting_id})"
+                if rel_type == "DECIDED_IN" and meeting_id
+                else (
+                    f"Knowledge Graph (Meeting #{meeting_id})"
+                    if meeting_id
+                    else "Knowledge Graph"
+                )
+            )
+            if snippet:
+                sources.append({"meeting": label, "snippet": str(snippet)[:300]})
+            continue
+        if record_type == "calendar_event":
+            cal_title = record.get("title") or "Calendar task"
+            cal_status = record.get("status") or "ACTIVE"
+            cal_owner = record.get("owner") or "Unassigned"
+            cal_due = record.get("deadline") or "unscheduled"
+            sources.append({
+                "meeting": f"Calendar (Meeting #{meeting_id})" if meeting_id else "Calendar",
+                "snippet": f"{cal_title} — {cal_owner}, due {cal_due} [{cal_status}]"[:300],
+            })
+            continue
+        snippet = (
+            record.get("evidence")
+            or record.get("text")
+            or record.get("transcript")
+            or record.get("description")
         )
         if snippet:
             sources.append({
@@ -256,25 +366,52 @@ async def get_meeting(meeting_id: int, db: Session = Depends(get_db)):
 
 
 @app.delete("/meetings/{meeting_id}", status_code=200)
-async def delete_meeting(meeting_id: int, db: Session = Depends(get_db)):
-    """Delete a meeting and clean up associated calendar events."""
+async def delete_meeting(
+    meeting_id: int,
+    http_request: Request,
+    db: Session = Depends(get_db),
+):
+    """Delete a meeting and clean up associated calendar events, KG records, and FAISS vectors."""
     from app.models import Meeting, CalendarEvent
+    from app.services.knowledge_service import delete_meeting_knowledge
     from sqlalchemy import delete as sa_delete
+    incog_id = _get_incognito_session_id(http_request)
     meeting = db.get(Meeting, meeting_id)
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
     db.execute(sa_delete(CalendarEvent).where(CalendarEvent.source_meeting_id == meeting_id))
+    kg_deleted = delete_meeting_knowledge(db, meeting_id)
     db.delete(meeting)
     db.commit()
-    return {"message": "Meeting deleted successfully", "id": meeting_id}
+
+    # Remove meeting chunks and orphaned KG entity vectors from FAISS
+    chunks_removed = delete_meeting_chunks(meeting_id, session_id=incog_id)
+    entity_vecs_removed = delete_entity_vectors(
+        kg_deleted.get("deleted_entity_ids", []),
+        session_id=incog_id,
+    )
+    return {
+        "message": "Meeting deleted successfully",
+        "id": meeting_id,
+        "knowledge_deleted": kg_deleted,
+        "vectors_deleted": {
+            "chunks": chunks_removed,
+            "entities": entity_vecs_removed,
+        },
+    }
 
 
 @app.post("/meetings", status_code=201)
-async def save_meeting(data: dict, db: Session = Depends(get_db)):
-    """Save a processed meeting, resolve completed calendar tasks, and auto-assign action items."""
+async def save_meeting(
+    data: dict,
+    http_request: Request,
+    db: Session = Depends(get_db),
+):
+    """Save a processed meeting, resolve completed calendar tasks, sync KG, and index FAISS vectors."""
     from app.models import Meeting, CalendarEvent
     from app.services.work_resolver import detect_work_resolutions
     from sqlalchemy import select as sa_select
+    incog_id = _get_incognito_session_id(http_request)
     
     # 1. Normalize and Save Meeting
     raw_processed = data.get("processed_data", {})
@@ -352,6 +489,7 @@ async def save_meeting(data: dict, db: Session = Depends(get_db)):
         resolved_event_ids.add(event_id)
 
     # 3. Auto-assign Action Items to Calendar
+    created_calendar_events = []
     for item in action_items:
         deadline = item.get("deadline") or item.get("when")
         if not deadline or str(deadline).lower() in ["tbd", "unknown", "none", "-"]:
@@ -375,7 +513,13 @@ async def save_meeting(data: dict, db: Session = Depends(get_db)):
             source_meeting_id=db_meeting.id,
             status="ACTIVE"
         )
-        crud.create_calendar_event(db, event_data)
+        created_event = crud.create_calendar_event(db, event_data)
+        created_calendar_events.append({
+            "id": created_event.id,
+            "title": created_event.title,
+            "owner": created_event.owner,
+            "date": created_event.date,
+        })
 
     # 4. Ingest into Relational Knowledge Layer
     from app.services.knowledge_service import sync_meeting_to_knowledge_graph
@@ -388,8 +532,42 @@ async def save_meeting(data: dict, db: Session = Depends(get_db)):
         meeting_title=meeting_title,
         speakers=speakers_list,
         structured_report=structured_report,
-        resolutions=detected_resolutions
+        resolutions=detected_resolutions,
+        calendar_events=created_calendar_events,
     )
+
+    # 5. Index speaker-turn chunks and KG entities into FAISS (disk or RAM-only Incognito)
+    from app.models import KnowledgeEntity
+    indexed_chunks = 0
+    indexed_entities = 0
+    try:
+        chunks = chunk_meeting_transcript(db_meeting.id, transcript_text)
+        if chunks:
+            indexed_chunks = add_chunks(chunks, session_id=incog_id)
+
+        meeting_entities = list(
+            db.execute(
+                select(KnowledgeEntity).where(
+                    KnowledgeEntity.source_meeting_id == db_meeting.id
+                )
+            ).scalars().all()
+        )
+        if meeting_entities:
+            indexed_entities = index_entities(
+                [
+                    {
+                        "id": e.id,
+                        "entity_type": e.entity_type,
+                        "name": e.name,
+                        "description": e.description,
+                        "source_meeting_id": e.source_meeting_id,
+                    }
+                    for e in meeting_entities
+                ],
+                session_id=incog_id,
+            )
+    except Exception as exc:
+        logger.warning("FAISS indexing skipped for meeting %s: %s", db_meeting.id, type(exc).__name__)
 
     return {
         "meeting": {
@@ -401,7 +579,8 @@ async def save_meeting(data: dict, db: Session = Depends(get_db)):
             "transcript": db_meeting.transcript,
             "processed_data": db_meeting.processed_data,
         },
-        "resolutions": detected_resolutions
+        "resolutions": detected_resolutions,
+        "indexed": {"chunks": indexed_chunks, "entities": indexed_entities},
     }
 
 
@@ -426,26 +605,31 @@ async def get_entity_connections(entity_id: int, db: Session = Depends(get_db)):
 @app.post("/knowledge/query", response_model=KnowledgeQueryResponse)
 async def knowledge_query_endpoint(
     request: KnowledgeQueryRequest,
+    http_request: Request,
     db: Session = Depends(get_db),
 ):
-    """Answer questions using knowledge base entities, relationships, and meeting transcripts.
+    """Answer questions using fused Dual RAG (Vector RAG + GraphRAG) and meeting transcripts.
 
-    Parses the transcript from the knowledge base and answers questions about the meeting
-    accordingly. Optionally scope to a specific meeting via meeting_id.
+    Supports ``mode`` ∈ {keyword, vector, graph, dual} (default ``dual``).
+    Optionally scope to a specific meeting via ``meeting_id``.
     """
     from app.models import Meeting
-    from app.services.knowledge_service import (
-        get_knowledge_facts_for_query,
-        build_knowledge_evidence_context,
-    )
+    from app.services.knowledge_service import build_knowledge_evidence_context
 
+    incog_id = _get_incognito_session_id(http_request)
     context: list[str] = []
     sources: list[KnowledgeSource] = []
 
-    # 1. Pull verified knowledge graph facts matching the question
-    kg_facts = get_knowledge_facts_for_query(
-        db, request.question, max_entities=request.limit
+    # 1. Pull fused Dual RAG records (Vector chunks + KG triples + Calendar state)
+    retrieved = retrieve_context(
+        db,
+        request.question,
+        limit=request.limit,
+        mode=request.mode,
+        meeting_id=request.meeting_id,
+        session_id=incog_id,
     )
+    kg_facts = [r for r in retrieved if r.get("source_tag") == "kg_triple"]
     if kg_facts:
         kg_context = build_knowledge_evidence_context(kg_facts)
         if kg_context:
@@ -465,11 +649,25 @@ async def knowledge_query_endpoint(
                 )
             )
 
-    # 2. If a meeting_id is given, include that meeting's transcript as context
+    for rec in retrieved:
+        if rec.get("source_tag") == "vector_chunk" and rec.get("text"):
+            context.append(rec["text"])
+            mid = rec.get("meeting_id")
+            sources.append(
+                KnowledgeSource(
+                    meeting=f"Meeting #{mid}" if mid else None,
+                    entity_type="CHUNK",
+                    entity_name=rec.get("speaker") or "Speaker",
+                    evidence=str(rec["text"])[:300],
+                )
+            )
+
+    # 2. If a meeting_id is given, ensure it exists and include its transcript as context
     if request.meeting_id is not None:
         meeting = db.get(Meeting, request.meeting_id)
         if meeting:
-            context.append(meeting.transcript)
+            if meeting.transcript and meeting.transcript not in context:
+                context.append(meeting.transcript)
             preview = (
                 meeting.transcript[:200] + "..."
                 if len(meeting.transcript) > 200
@@ -505,26 +703,25 @@ async def knowledge_query_endpoint(
 
     if not answer_text:
         # Rule-based fallback using existing Q&A engine
-        enhanced_context = [r.get("transcript", "") for r in context if r.get("transcript")]
-        enhanced_context = [c for c in enhanced_context if c]
-        enhanced_context.extend(request.context[:5])
-
-        from app.services.meeting_qa import answer_query
-
-        result = answer_query(request.query, enhanced_context)
+        fallback_context = [c for c in context if isinstance(c, str) and c.strip()]
+        result = answer_query(request.question, fallback_context)
         answer_text = result.get(
             "answer",
             "The information is not available in the provided transcripts.",
         )
 
-        # Merge rule-based sources
-        seen_snippets = {s["snippet"] for s in sources}
+        # Merge rule-based sources without duplicating existing evidence
+        seen_evidence = {s.evidence for s in sources if s.evidence}
         for s in result.get("sources", []):
-            if s.get("snippet") and s["snippet"] not in seen_snippets:
+            snippet = s.get("snippet")
+            if snippet and snippet not in seen_evidence:
                 sources.append(
-                    {"meeting": s.get("meeting", "Knowledge Graph"), "snippet": s["snippet"][:300]}
+                    KnowledgeSource(
+                        meeting=s.get("meeting", "Knowledge Graph"),
+                        evidence=snippet[:300],
+                    )
                 )
-                seen_snippets.add(s["snippet"])
+                seen_evidence.add(snippet)
 
     return KnowledgeQueryResponse(answer=answer_text, sources=sources)
 

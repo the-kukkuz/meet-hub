@@ -30,9 +30,13 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./app.db"
 
     # Groq settings
-    groq_api_key: str
+    groq_api_key: str = ""
     groq_model: str = "openai/gpt-oss-120b"
     groq_base_url: str = "https://api.groq.com"
+
+    # Phase 2A / 3 ablation feature flags
+    enable_temporal_kg: bool = True
+    enable_provenance_check: bool = True
 
 
 @lru_cache()

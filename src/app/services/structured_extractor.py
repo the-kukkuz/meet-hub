@@ -197,7 +197,7 @@ def _deduplicate(items: list[dict], key: str, threshold: float = 0.80) -> list[d
 # ---------------------------------------------------------------------------
 
 _DUE_RE = re.compile(
-    r"\b(?:by|before|until|due(?:\s+on)?|no\s+later\s+than)\s+"
+    r"\b(?:by|before|until|starting|due(?:\s+on)?|no\s+later\s+than)\s+"
     r"([^.,;?\n]+)",
     re.IGNORECASE,
 )
@@ -349,10 +349,16 @@ _TASK_PATTERNS = [
     rf"\b(?:action\s+item|action\s+items|todo|to-do|task)\s*[:\-]\s*"
     rf"(?P<detail>[^.\n!?]+)",
 
-    # Self-assignment: "I'll send the deck"
-    r"\b(?:i|i'?ll|i'?m\s+going\s+to)\s+(?:will|can|shall|am\s+going\s+to|"
-    r"'?m\s+going\s+to)?\s*(?P<detail>(?:will\s+|to\s+|need\s+to\s+|"
-    r"should\s+)?[^.\n!?]+)",
+    # Explicit third-party ownership transfer / handoff:
+    # "David from Legal has taken ownership of the compliance sign-off."
+    rf"\b(?P<owner>{_OWNER_TOKEN})(?:\s+from\s+[A-Z][A-Za-z0-9\s&\-]{{1,24}})?\s+"
+    rf"(?:has\s+)?(?:taken\s+ownership\s+of|taken\s+over|took\s+over|"
+    rf"is\s+taking\s+ownership\s+of)\s+(?P<detail>[^.\n!?]+)",
+
+    # Self-assignment: require an explicit commitment modal so past-tense updates
+    # like "I already finished..." or "I am blocked..." never become new tasks.
+    r"\b(?:i(?:'?ll|\s+(?:will|can|shall|am\s+going\s+to|'?m\s+going\s+to|"
+    r"need\s+to|have\s+to)))\s+(?P<detail>[^.\n!?]+)",
 
     # Passive assignment: "The migration plan is assigned to Marcus."
     rf"(?P<detail>[^.\n!?]+?)\s+(?:is|are|was|were|has\s+been|have\s+been)\s+"
@@ -378,6 +384,32 @@ _SUGGESTION_RE = re.compile(
 )
 
 _SELF_REF_RE = re.compile(r"^\s*(?:i|i'?ll|i'?m|we'?ll|we'?re)\b", re.IGNORECASE)
+_FIRST_PERSON_COMMIT_RE = re.compile(
+    r"^\s*i(?:'?ll|\s+(?:will|can|shall|am\s+going\s+to|'?m\s+going\s+to|need\s+to|have\s+to))\b",
+    re.IGNORECASE,
+)
+_LEADING_FILLER_RE = re.compile(
+    r"^(?:heads\s+up\s*[—–\-:,]*\s*|that\s+means\s+(?:my\s+)?|"
+    r"good\s+catch[.!,\s]*|good\s+news[,.\s]*|yes[,.\s]+|yeah[,.\s]+|"
+    r"sure[,.\s]+|actually[,.\s]+|quick\s+note[:,\s]+|just\s+a\s+note[:,\s]+)+",
+    re.IGNORECASE,
+)
+_TRAILING_CLAUSE_RE = re.compile(
+    r"\s*,?\s*\b(?:though|although|however|even\s+though)\b.*$",
+    re.IGNORECASE,
+)
+_EXPLICIT_BLOCKER_CLAUSE_RE = re.compile(
+    r"\b(?:blocked\s+(?:by|on)|waiting\s+(?:on|for)|pending\s+(?:on|for)|stuck\s+on)\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_display_text(text: str, strip_trailing_contrast: bool = False) -> str:
+    """Strip conversational lead-ins (and optional contrast clauses) while keeping evidence verbatim."""
+    cleaned = _LEADING_FILLER_RE.sub("", (text or "").strip())
+    if strip_trailing_contrast:
+        cleaned = _TRAILING_CLAUSE_RE.sub("", cleaned).strip()
+    return _normalize(cleaned)
 
 # Never resolve an owner to a pronoun or collective â€” they are not people (R3).
 _NON_PERSON_OWNERS = frozenset({
@@ -395,6 +427,7 @@ def _resolve_assignee(
     raw_owner: Optional[str],
     utterance: dict,
     speakers: list[str],
+    matched_text: str = "",
 ) -> Optional[str]:
     """Map a candidate owner onto a detected speaker, else ``None`` (R3)."""
     if raw_owner:
@@ -410,8 +443,8 @@ def _resolve_assignee(
                 return candidate
         return None
 
-    # Self-assignment â†’ the speaker, provided they were identified.
-    if _SELF_REF_RE.match(utterance["text"]):
+    # Self-assignment → the speaker, even after greetings like "Good catch. I will..."
+    if _SELF_REF_RE.match(utterance["text"]) or _FIRST_PERSON_COMMIT_RE.match(matched_text or ""):
         speaker = utterance["speaker"]
         if speaker and speaker.lower() not in {"unknown", "unassigned"}:
             return speaker
@@ -446,7 +479,10 @@ def extract_tasks(
             if not match:
                 continue
 
-            detail = _normalize(_strip_deadline_clause(match.group("detail")))
+            detail = _clean_display_text(
+                _strip_deadline_clause(match.group("detail")),
+                strip_trailing_contrast=True,
+            )
             if len(detail) < _MIN_TASK_LEN:
                 continue
 
@@ -466,13 +502,16 @@ def extract_tasks(
                 continue
 
             assignee = _resolve_assignee(
-                match.groupdict().get("owner"), utterance, speakers
+                match.groupdict().get("owner"),
+                utterance,
+                speakers,
+                matched_text=match.group(0),
             )
             due_date = extract_due_date(text, meeting_date)
 
             tasks.append({
                 "title": _shorten(detail),
-                "description": _normalize(utterance["text"]) or None,
+                "description": _clean_display_text(utterance["text"]) or None,
                 "assignee": assignee,
                 "due_date": due_date,
                 "evidence": utterance["evidence"],
@@ -553,8 +592,17 @@ def extract_blockers(utterances: list[dict]) -> list[dict]:
             if not match:
                 continue
 
-            # Report the speaker's full turn so no context is lost.
-            issue = _normalize(text)
+            # Clean conversational lead-ins while preserving verbatim evidence.
+            # If the turn embeds an explicit blocker clause ("..., though X is blocked by Y"),
+            # keep the blocker clause focused so it doesn't swallow the whole task.
+            clause_match = re.search(
+                r"\b(?:though|although|however|but)\s+([^.\n!?]*\b"
+                r"(?:blocked\s+(?:by|on)|waiting\s+(?:on|for)|pending\s+(?:on|for)|stuck\s+on)\b[^.\n!?]*)",
+                text,
+                re.IGNORECASE,
+            )
+            issue_source = clause_match.group(1) if clause_match else text
+            issue = _clean_display_text(issue_source)
             if len(issue) < _MIN_TASK_LEN:
                 continue
 
@@ -827,9 +875,14 @@ def extract_structured_report(raw_transcript: Optional[str]) -> dict:
 
     blockers = extract_blockers(utterances)
 
-    # An utterance cannot be both a commitment and a blocker.
+    # An utterance cannot be both a commitment and a blocker — *unless* it
+    # contains an explicit embedded blocker clause (e.g. "I'll own X, though X is blocked by Y").
     task_evidence = {t["evidence"] for t in tasks}
-    blockers = [b for b in blockers if b["evidence"] not in task_evidence]
+    blockers = [
+        b for b in blockers
+        if b["evidence"] not in task_evidence
+        or _EXPLICIT_BLOCKER_CLAUSE_RE.search(b["issue"] or "")
+    ]
 
     assignees = {t["assignee"] for t in tasks if t["assignee"]}
 

@@ -67,6 +67,7 @@ class MeetingQueryRequest(BaseModel):
 
     query: str
     context: list[str] = Field(default_factory=list)
+    mode: str = "dual"  # keyword | vector | graph | dual
 
 
 # Sentiment Analysis schemas
@@ -214,6 +215,7 @@ class KnowledgeQueryRequest(BaseModel):
     question: str
     meeting_id: int | None = None
     limit: int = 5
+    mode: str = "dual"  # keyword | vector | graph | dual
 
 
 class KnowledgeQueryResponse(BaseModel):
@@ -236,6 +238,7 @@ class CrossMeetingAnalysisResponse(BaseModel):
 
     answer: str
     cross_meeting_insights: str
+    conflicting_decisions: list[dict] = []
     sources: list[CrossMeetingSource] = []
 
 

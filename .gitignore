@@ -100,3 +100,9 @@ Thumbs.db
 
 # Database
 *.db
+
+# Vector indices (normal-mode FAISS persistence)
+data/faiss/
+
+# Generated evaluation outputs
+eval/results/
