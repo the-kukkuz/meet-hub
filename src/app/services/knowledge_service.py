@@ -758,6 +758,7 @@ def delete_meeting_knowledge(db: Session, meeting_id: int) -> dict:
     )
 
     deleted_entities = 0
+    deleted_entity_ids: list[int] = []
     for entity in candidate_entities:
         has_edge = db.execute(
             select(KnowledgeRelationship.id).where(
@@ -768,6 +769,7 @@ def delete_meeting_knowledge(db: Session, meeting_id: int) -> dict:
             ).limit(1)
         ).first()
         if not has_edge:
+            deleted_entity_ids.append(entity.id)
             db.delete(entity)
             deleted_entities += 1
 
@@ -775,6 +777,7 @@ def delete_meeting_knowledge(db: Session, meeting_id: int) -> dict:
     return {
         "deleted_relationships": deleted_relationships,
         "deleted_entities": deleted_entities,
+        "deleted_entity_ids": deleted_entity_ids,
     }
 
 
